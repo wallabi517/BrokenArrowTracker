@@ -8,4 +8,8 @@ preview-*/
 *.pcap
 *.pcapng
 *.log
+*.replay.zip
+Assets/black-coast.webp
+1.png
+Main_Page.png
 .vs/

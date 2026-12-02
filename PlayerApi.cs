@@ -22,14 +22,14 @@ public sealed class PlayerApi
         {
             if (cache.TryGetValue(key, out cached) && cached.ExpiresUtc > DateTime.UtcNow) return cached.Result;
             var result = await SearchCoreAsync(name.Trim(), playerId, ct);
-            DiagnosticLog.Write("BATRACE", result is null ? $"not-found name={name} id={playerId ?? "-"}" : $"matched query={name} id={playerId ?? "-"} name={result.Name} steam={result.SteamId ?? "-"}");
+            DiagnosticLog.Write("BATRACE", "State updated");
             cache[key] = new CacheEntry(result, DateTime.UtcNow.Add(result is null ? TimeSpan.FromSeconds(30) : TimeSpan.FromMinutes(5)));
             return result;
         }
         catch (OperationCanceledException) { throw; }
-        catch (Exception ex)
+        catch (Exception)
         {
-            DiagnosticLog.Write("BATRACE", $"error name={key} message={ex.Message}");
+            DiagnosticLog.Write("BATRACE", "Operation failed");
             throw;
         }
         finally { requestSlots.Release(); }
@@ -55,7 +55,13 @@ public sealed class PlayerApi
         return new(Read(candidate, "name") ?? name, id, steamId,
             details.Elo ?? Number(candidate, "rating"), details.Rank ?? Int(candidate, "rank"),
             details.Level ?? Int(candidate, "level"), details.RatingGames ?? Int(candidate, "rating_games"),
-            details.Kd, details.Turtle, avatarUrl, Date(candidate, "updated_at"), "BATrace");
+            details.Kd, details.Turtle, avatarUrl, Date(candidate, "updated_at"), "BATrace")
+        {
+            RecentWins = details.RecentWins,
+            RecentLosses = details.RecentLosses,
+            RecentDraws = details.RecentDraws,
+            RecentGames = details.RecentGames
+        };
     }
 
     private async Task<string?> ReadSteamAvatarAsync(string? steamId, CancellationToken ct)
@@ -86,10 +92,62 @@ public sealed class PlayerApi
             var currentRating = matches.Select(match => ParseDouble(
                 Regex.Match(match.Value, "\\\"NewRating\\\":(?<v>[0-9.]+)").Groups["v"].Value))
                 .Where(value => value is not null).LastOrDefault();
+            var recent = ReadRecentRecord(text, id);
             return new DetailedStats(kd, turtle, DetailDouble(info, "rating") ?? currentRating, DetailInt(info, "rank"),
-                DetailInt(info, "level"), DetailInt(info, "ratingGames"), DetailString(info, "steamId"));
+                DetailInt(info, "level"), DetailInt(info, "ratingGames"), DetailString(info, "steamId"),
+                recent.Wins, recent.Losses, recent.Draws, recent.Games);
         }
-        catch { return new DetailedStats(null, null, null, null, null, null, null); }
+        catch (OperationCanceledException) { throw; }
+        catch (Exception)
+        {
+            DiagnosticLog.Write("BATRACE", "Operation failed");
+            return new DetailedStats(null, null, null, null, null, null, null, null, null, null, null);
+        }
+    }
+
+    private static RecentRecord ReadRecentRecord(string text, string playerId)
+    {
+        var matchIdsBody = Regex.Match(text, "\\\"matchIds\\\":\\[(?<ids>.*?)\\]", RegexOptions.Singleline)
+            .Groups["ids"].Value;
+        var matchIds = Regex.Matches(matchIdsBody, "\\\"(?<id>\\d+)\\\"")
+            .Select(match => match.Groups["id"].Value).Distinct().ToArray();
+        var positions = matchIds.Select(matchId =>
+        {
+            var token = $"\"{matchId}\":{{";
+            return (MatchId: matchId, Position: text.IndexOf(token, StringComparison.Ordinal));
+        }).Where(item => item.Position >= 0).OrderBy(item => item.Position).ToArray();
+        var games = new List<(long EndTime, bool? Won)>();
+        for (var index = 0; index < positions.Length; index++)
+        {
+            var start = positions[index].Position;
+            var end = index + 1 < positions.Length ? positions[index + 1].Position :
+                text.IndexOf(",\"stbid\"", start, StringComparison.Ordinal);
+            if (end < 0) end = text.Length;
+            var body = text[start..end];
+            var playerToken = $"\"{playerId}\":{{";
+            var playerStart = body.IndexOf(playerToken, StringComparison.Ordinal);
+            if (playerStart < 0) continue;
+            var playerEnd = body.IndexOf('}', playerStart + playerToken.Length);
+            if (playerEnd < 0) continue;
+            var player = body[playerStart..playerEnd];
+            var endTime = long.TryParse(Regex.Match(body, "\\\"EndTime\\\":(?<v>\\d+)").Groups["v"].Value,
+                out var parsedEndTime) ? parsedEndTime : 0;
+            var victoryLevel = int.TryParse(Regex.Match(body, "\\\"VictoryLevel\\\":(?<v>\\d+)").Groups["v"].Value,
+                out var parsedVictoryLevel) ? parsedVictoryLevel : -1;
+            if (victoryLevel == 40)
+            {
+                games.Add((endTime, null));
+                continue;
+            }
+            var winnerTeam = int.TryParse(Regex.Match(body, "\\\"WinnerTeam\\\":(?<v>\\d+)").Groups["v"].Value,
+                out var parsedWinnerTeam) ? parsedWinnerTeam : 0;
+            var playerTeam = int.TryParse(Regex.Match(player, "\\\"TeamId\\\":(?<v>\\d+)").Groups["v"].Value,
+                out var parsedPlayerTeam) ? parsedPlayerTeam : 0;
+            games.Add((endTime, winnerTeam == playerTeam));
+        }
+        var recent = games.OrderByDescending(game => game.EndTime).Take(10).ToArray();
+        return new RecentRecord(recent.Count(game => game.Won is true),
+            recent.Count(game => game.Won is false), recent.Count(game => game.Won is null), recent.Length);
     }
 
     private static double? DetailDouble(string body, string name) => ParseDouble(
@@ -116,5 +174,6 @@ public sealed class PlayerApi
         DateTimeOffset.TryParse(Read(value, key), CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var result) ? result : null;
     private sealed record CacheEntry(PlayerResult? Result, DateTime ExpiresUtc);
     private sealed record DetailedStats(double? Kd, double? Turtle, double? Elo, int? Rank, int? Level,
-        int? RatingGames, string? SteamId);
+        int? RatingGames, string? SteamId, int? RecentWins, int? RecentLosses, int? RecentDraws, int? RecentGames);
+    private sealed record RecentRecord(int Wins, int Losses, int Draws, int Games);
 }

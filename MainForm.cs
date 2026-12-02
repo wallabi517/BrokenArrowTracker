@@ -35,6 +35,7 @@ public sealed class MainForm : Form
     private LobbySnapshot? lastLobbySnapshot;
     private bool matchView;
     private bool settingsOpen;
+    private bool replayOpen;
     private bool rosterViewIsMatch;
 
     public MainForm()
@@ -62,9 +63,11 @@ public sealed class MainForm : Form
         bar.Controls.Add(new Label { Text = "BROKEN ARROW TRACKER", AutoSize = true, Location = new Point(36, 18), Font = new Font("Bahnschrift SemiBold", 12f), ForeColor = Primary });
         var home = HeaderButton("대시보드"); home.Location = new Point(238, 12);
         home.Click += (_, _) => ShowHome();
-        var settings = HeaderButton("설정"); settings.Location = new Point(330, 12);
+        var replay = HeaderButton("리플레이 분석"); replay.Size = new Size(112, 34); replay.Location = new Point(330, 12);
+        replay.Click += (_, _) => ShowReplayPreview();
+        var settings = HeaderButton("설정"); settings.Location = new Point(452, 12);
         settings.Click += (_, _) => ShowSettings();
-        bar.Controls.AddRange([home, settings]);
+        bar.Controls.AddRange([home, replay, settings]);
         var source = new Label { Text = "DATA BY BATRACE", AutoSize = true, ForeColor = Muted, Anchor = AnchorStyles.Top | AnchorStyles.Right };
         source.Location = new Point(Width - 190, 21); bar.Resize += (_, _) => source.Left = bar.ClientSize.Width - source.Width - 22;
         bar.Controls.Add(source); return bar;
@@ -81,13 +84,44 @@ public sealed class MainForm : Form
     private void ShowHome()
     {
         settingsOpen = false;
+        replayOpen = false;
+        ResizeForPage(new Size(1280, 900));
         if (lastLobbySnapshot is { Players.Count: > 0 }) _ = LoadPlayersSafelyAsync(lastLobbySnapshot, force: true);
         else ShowDashboard();
+    }
+
+    private void ShowReplayPreview()
+    {
+        settingsOpen = false;
+        replayOpen = true;
+        ClearContent();
+        ResetRosterControls();
+        ResizeForPage(new Size(1500, 920));
+        var preview = new ReplayPreviewForm(trackerSettings)
+        {
+            TopLevel = false,
+            FormBorderStyle = FormBorderStyle.None,
+            Dock = DockStyle.Fill
+        };
+        content.Controls.Add(preview);
+        preview.Show();
+    }
+
+    private void ResizeForPage(Size targetClientSize)
+    {
+        if (ClientSize == targetClientSize) return;
+        var center = new Point(Left + Width / 2, Top + Height / 2);
+        ClientSize = targetClientSize;
+        var area = Screen.FromPoint(center).WorkingArea;
+        Left = Math.Clamp(center.X - Width / 2, area.Left, Math.Max(area.Left, area.Right - Width));
+        Top = Math.Clamp(center.Y - Height / 2, area.Top, Math.Max(area.Top, area.Bottom - Height));
     }
 
     private void ShowSettings()
     {
         settingsOpen = true;
+        replayOpen = false;
+        ResizeForPage(new Size(1280, 900));
         ClearContent();
         ResetRosterControls();
         var page = new Panel { Dock = DockStyle.Fill, BackColor = Canvas };
@@ -129,7 +163,17 @@ public sealed class MainForm : Form
 
         page.Resize += (_, _) => section.Width = page.ClientSize.Width - 56;
         page.Resize += (_, _) => steamSection.Width = page.ClientSize.Width - 56;
-        page.Controls.AddRange([section, steamSection]); content.Controls.Add(page);
+        var replayFolder = MakeButton("리플레이 폴더 변경", (_, _) =>
+        {
+            using var dialog = new FolderBrowserDialog { SelectedPath = trackerSettings.ReplayPath };
+            if (dialog.ShowDialog(this) != DialogResult.OK) return;
+            try { trackerSettings.SetReplayPath(dialog.SelectedPath); ShowSettings(); }
+            catch (IOException ex) { MessageBox.Show(this, ex.Message); }
+            catch (UnauthorizedAccessException ex) { MessageBox.Show(this, ex.Message); }
+        });
+        replayFolder.SetBounds(28, 360, 160, 36);
+        var replayPath = new Label { Text = trackerSettings.ReplayPath, AutoSize = true, Location = new Point(28, 408), ForeColor = Muted };
+        page.Controls.AddRange([section, steamSection, replayFolder, replayPath]); content.Controls.Add(page);
     }
 
     private void BrowseSteamPath()
@@ -171,6 +215,8 @@ public sealed class MainForm : Form
 
     private void ShowDashboard()
     {
+        replayOpen = false;
+        ResizeForPage(new Size(1280, 900));
         ClearContent();
         ResetRosterControls();
         var page = new Panel { Dock = DockStyle.Fill, BackColor = Canvas, Padding = new Padding(28, 24, 28, 28) };
@@ -255,7 +301,7 @@ public sealed class MainForm : Form
             return;
         }
         var normalized = names.Distinct(StringComparer.OrdinalIgnoreCase).Take(64).ToArray();
-        DiagnosticLog.Write(lobby.IsMatch ? "MATCH" : "LOBBY", $"room={lobby.RoomName ?? "-"} marker={lobby.HasLobbyMarker} candidates=[{string.Join(" | ", normalized)}]");
+        DiagnosticLog.Write(lobby.IsMatch ? "MATCH" : "LOBBY", "State updated");
         if (!force && !mapsChanged && normalized.SequenceEqual(lastNames, StringComparer.OrdinalIgnoreCase) &&
             string.Equals(lobby.RoomName, lastRoomName, StringComparison.OrdinalIgnoreCase) &&
             DateTime.UtcNow - lastLookupUtc < TimeSpan.FromSeconds(30)) return;
@@ -274,16 +320,18 @@ public sealed class MainForm : Form
         connection.Text = "플레이어 정보 조회 중";
         connection.ForeColor = Muted;
 
+        var existingPlayers = displayedPlayers.GroupBy(player => player.Name, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(group => group.Key, group => group.First(), StringComparer.OrdinalIgnoreCase);
         var packetPlayers = selectedMatchPlayers.GroupBy(player => player.Name, StringComparer.OrdinalIgnoreCase)
             .ToDictionary(group => group.Key, group =>
             {
                 var player = group.First();
+                if (existingPlayers.TryGetValue(player.Name, out var existing))
+                    return existing with { Id = player.Id.ToString() };
                 return new PlayerResult(player.Name, player.Id.ToString(), SteamId: null, Elo: null,
                 GlobalRank: null, Level: null, RatingGames: null, Kd: null, TurtleIndex: null,
                 AvatarUrl: null, UpdatedAt: null, Source: "Packet");
             }, StringComparer.OrdinalIgnoreCase);
-        var existingPlayers = displayedPlayers.GroupBy(player => player.Name, StringComparer.OrdinalIgnoreCase)
-            .ToDictionary(group => group.Key, group => group.First(), StringComparer.OrdinalIgnoreCase);
         var trustedLobbyPlayers = !lobby.IsMatch && lobby.PlayersAreTrusted
             ? normalized.ToDictionary(name => name, name => existingPlayers.GetValueOrDefault(name) ??
                 new PlayerResult(name, name, SteamId: null, Elo: null,
@@ -293,9 +341,10 @@ public sealed class MainForm : Form
         var identifiedPlayerIds = (lobby.IdentifiedPlayers ?? lobby.MatchPlayers ?? Array.Empty<MatchPlayer>())
             .GroupBy(player => player.Name, StringComparer.OrdinalIgnoreCase)
             .ToDictionary(group => group.Key, group => group.First().Id.ToString(), StringComparer.OrdinalIgnoreCase);
-        if (lobby.IsMatch && !settingsOpen)
-            ShowMatchRoster(packetPlayers.Values.ToArray(), selectedMatchPlayers, localTeam, removeMissing: true);
-        else if (!lobby.IsMatch && trustedLobbyPlayers.Count > 0 && !settingsOpen)
+        if (lobby.IsMatch && !settingsOpen && !replayOpen)
+            ShowMatchRoster(packetPlayers.Values.ToArray(), selectedMatchPlayers, localTeam,
+                removeMissing: lobby.MatchRosterConfirmed);
+        else if (!lobby.IsMatch && trustedLobbyPlayers.Count > 0 && !settingsOpen && !replayOpen)
         {
             var immediateRoster = normalized
                 .Where(trustedLobbyPlayers.ContainsKey)
@@ -334,7 +383,7 @@ public sealed class MainForm : Form
             return (Name: name, Player: player);
         }).Where(item => item.Player is not null).Take(lobby.IsMatch ? 10 : 12).ToArray();
         if (!lobby.IsMatch) capture.SetVerifiedLobbyPlayers(orderedRoster.Select(item => item.Name));
-        DiagnosticLog.Write("BATRACE", $"verified=[{string.Join(" | ", orderedRoster.Select(item => item.Name))}] rejected=[{string.Join(" | ", normalized.Except(orderedRoster.Select(item => item.Name), StringComparer.OrdinalIgnoreCase))}]");
+        DiagnosticLog.Write("BATRACE", "State updated");
         if (orderedRoster.Length == 0)
         {
             connection.Text = "BATrace 조회 결과 없음";
@@ -344,8 +393,9 @@ public sealed class MainForm : Form
         connection.Text = "로비 연결됨";
         connection.ForeColor = Accent;
         displayedPlayers = orderedRoster.Select(item => item.Player!).ToArray();
-        if (settingsOpen) return;
-        if (lobby.IsMatch) ShowMatchRoster(displayedPlayers, selectedMatchPlayers, localTeam, removeMissing: true);
+        if (settingsOpen || replayOpen) return;
+        if (lobby.IsMatch) ShowMatchRoster(displayedPlayers, selectedMatchPlayers, localTeam,
+            removeMissing: lobby.MatchRosterConfirmed);
         else ShowLobby(lobby.RoomName, orderedRoster, removeMissing: true);
     }
 
@@ -472,6 +522,18 @@ public sealed class MainForm : Form
     {
         var wantsEnemyTable = isMatch && trackerSettings.ShowEnemyPlayers;
         if (lobbyTable is not null && rosterViewIsMatch == isMatch && (enemyTable is not null) == wantsEnemyTable) return;
+        if (isMatch && !rosterViewIsMatch && lobbyPage is not null && lobbyTable is not null)
+        {
+            rosterViewIsMatch = true;
+            if (wantsEnemyTable && enemyTable is null)
+            {
+                enemyTitle = new Label { AutoSize = true, Font = new Font("Bahnschrift SemiBold", 20f), ForeColor = Primary };
+                enemySummary = new Label { AutoSize = true, ForeColor = Muted };
+                enemyTable = BuildRosterTable(Point.Empty);
+                lobbyPage.Controls.AddRange([enemyTitle, enemySummary, enemyTable]);
+            }
+            return;
+        }
         ClearContent();
         ResetRosterControls();
         rosterViewIsMatch = isMatch;
@@ -503,13 +565,13 @@ public sealed class MainForm : Form
     private TableLayoutPanel BuildRosterTable(Point location)
     {
         var table = new TableLayoutPanel { Location = location, Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right,
-            BackColor = Surface, CellBorderStyle = TableLayoutPanelCellBorderStyle.Single, ColumnCount = 9, RowCount = 1,
+            BackColor = Surface, CellBorderStyle = TableLayoutPanelCellBorderStyle.Single, ColumnCount = 10, RowCount = 1,
             Size = new Size(Math.Max(0, (lobbyPage?.ClientSize.Width ?? ClientSize.Width) - 56), 47) };
         table.RowStyles.Add(new RowStyle(SizeType.Absolute, 46));
-        foreach (var width in new[] { 28f, 10f, 12f, 8f, 12f, 10f, 10f, 10f })
+        foreach (var width in new[] { 24f, 9f, 11f, 7f, 10f, 8f, 11f, 9f, 11f })
             table.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, width));
         table.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 82));
-        string[] headers = ["플레이어", "ELO", "세계 순위", "레벨", "랭크 경기", "K/D", "Turtle", "Steam ID", ""];
+        string[] headers = ["플레이어", "ELO", "세계 순위", "레벨", "랭크 경기", "K/D", "최근 전적", "Turtle", "Steam ID", ""];
         for (var column = 0; column < headers.Length; column++) table.Controls.Add(TableLabel(headers[column], true), column, 0);
         return table;
     }
@@ -538,7 +600,7 @@ public sealed class MainForm : Form
         var indicator = new Panel { Dock = DockStyle.Left, Width = 3, BackColor = Accent };
         panel.Controls.AddRange([name, avatar, indicator]);
         avatar.BringToFront();
-        var values = Enumerable.Range(0, 7).Select(_ => TableLabel("—")).ToArray();
+        var values = Enumerable.Range(0, 8).Select(_ => TableLabel("—")).ToArray();
         var steamLink = new LinkLabel
         {
             Dock = DockStyle.Fill,
@@ -570,7 +632,7 @@ public sealed class MainForm : Form
         noteToolTip.SetToolTip(row.Name, note?.Reason ?? string.Empty);
         string[] values = [FormatElo(player.Elo), player.GlobalRank is int rank ? $"#{rank:N0}" : "—",
             player.Level?.ToString() ?? "—", player.RatingGames?.ToString("N0") ?? "—", player.Kd?.ToString("0.00") ?? "—",
-            player.TurtleIndex?.ToString("0.0") ?? "—", ShortSteam(player.SteamId)];
+            FormatRecentRecord(player), player.TurtleIndex?.ToString("0.0") ?? "—", ShortSteam(player.SteamId)];
         for (var index = 0; index < values.Length; index++) row.Values[index].Text = values[index];
         var steamLink = (LinkLabel)row.Values[^1];
         var hasSteamProfile = !string.IsNullOrWhiteSpace(player.SteamId);
@@ -591,6 +653,13 @@ public sealed class MainForm : Form
     }
 
     private static string PlayerKey(PlayerResult player) => player.Name;
+
+    private static string FormatRecentRecord(PlayerResult player)
+    {
+        if (player.RecentGames is not > 0) return "—";
+        var text = $"{player.RecentWins ?? 0}W {player.RecentLosses ?? 0}L";
+        return player.RecentDraws is > 0 ? $"{text} {player.RecentDraws}D" : text;
+    }
 
     private void EditPlayerNote(PlayerResult? player)
     {

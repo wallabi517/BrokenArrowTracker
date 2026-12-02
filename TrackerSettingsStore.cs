@@ -11,6 +11,9 @@ public sealed class TrackerSettingsStore
 
     public bool ShowEnemyPlayers { get; private set; } = true;
     public string? SteamPath { get; private set; }
+    public string ReplayPath { get; private set; } = Path.GetFullPath(Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+        "..", "LocalLow", "SteelBalalaikaStudio", "BrokenArrow", "Downloads", "Replays"));
     public bool SteamPathFound => SteamPath is not null;
 
     public TrackerSettingsStore()
@@ -21,6 +24,7 @@ public sealed class TrackerSettingsStore
             if (File.Exists(FilePath))
                 saved = JsonSerializer.Deserialize<SavedSettings>(File.ReadAllText(FilePath));
             ShowEnemyPlayers = true;
+            if (!string.IsNullOrWhiteSpace(saved?.ReplayPath)) ReplayPath = saved.ReplayPath;
             SteamPath = ValidateSteamPath(saved?.SteamPath) ?? FindSteamPath();
             Directory.CreateDirectory(Path.GetDirectoryName(FilePath)!);
             Save();
@@ -34,12 +38,19 @@ public sealed class TrackerSettingsStore
         if (validated is null) return false;
         SteamPath = validated;
         try { Directory.CreateDirectory(Path.GetDirectoryName(FilePath)!); Save(); } catch { }
-        DiagnosticLog.Write("SETTINGS", $"Steam path={SteamPath}");
+        DiagnosticLog.Write("SETTINGS", "State updated");
         return true;
     }
 
+    public void SetReplayPath(string path)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(FilePath)!);
+        File.WriteAllText(FilePath, JsonSerializer.Serialize(new SavedSettings(true, SteamPath, path)));
+        ReplayPath = path;
+    }
+
     private void Save() => File.WriteAllText(FilePath,
-        JsonSerializer.Serialize(new SavedSettings(true, SteamPath)));
+        JsonSerializer.Serialize(new SavedSettings(true, SteamPath, ReplayPath)));
 
     private static string? FindSteamPath()
     {
@@ -68,5 +79,5 @@ public sealed class TrackerSettingsStore
         catch { return null; }
     }
 
-    private sealed record SavedSettings(bool ShowEnemyPlayers, string? SteamPath = null);
+    private sealed record SavedSettings(bool ShowEnemyPlayers, string? SteamPath = null, string? ReplayPath = null);
 }

@@ -115,7 +115,7 @@ public sealed class PacketCaptureService : IDisposable
             }
             catch (Exception ex)
             {
-                DiagnosticLog.Write("CAPTURE", "패킷 분석 실패: " + ex.Message);
+                DiagnosticLog.Write("CAPTURE", "Operation failed");
                 StatusChanged?.Invoke("패킷 분석 복구 중: " + ex.Message);
             }
             ProcessGameLogSignals();
@@ -133,7 +133,7 @@ public sealed class PacketCaptureService : IDisposable
         {
             var code = await RunAsync("pktmon", $"filter add BrokenArrowNet{index + 1} -t UDP -i {NetworkCidrs[index]}", ct, true);
             if (code == 0) added++;
-            else DiagnosticLog.Write("CAPTURE", $"필터 등록 실패 cidr={NetworkCidrs[index]} exit={code}");
+            else DiagnosticLog.Write("CAPTURE", "Operation failed");
         }
 
         for (var index = 0; index < DirectServerPorts.Length; index++)
@@ -141,7 +141,7 @@ public sealed class PacketCaptureService : IDisposable
             var port = DirectServerPorts[index];
             var code = await RunAsync("pktmon", $"filter add BrokenArrowPort{index + 1} -t UDP -p {port}", ct, true);
             if (code == 0) added++;
-            else DiagnosticLog.Write("CAPTURE", $"필터 등록 실패 port={port} exit={code}");
+            else DiagnosticLog.Write("CAPTURE", "Operation failed");
         }
 
         var expected = NetworkCidrs.Length + DirectServerPorts.Length;
@@ -173,7 +173,7 @@ public sealed class PacketCaptureService : IDisposable
         if (lobby.CandidateMaps is { Count: > 0 })
         {
             foreach (var map in lobby.CandidateMaps) currentCandidateMaps.Add(map);
-            DiagnosticLog.Write("MAP", $"패킷 맵 후보=[{string.Join(" | ", currentCandidateMaps)}]");
+            DiagnosticLog.Write("MAP", "State updated");
         }
         IReadOnlyList<MatchPlayer> structuredPlayers = lobby.MatchPlayers ?? Array.Empty<MatchPlayer>();
         if (lobby.MatchPlayers is { Count: > 0 })
@@ -186,6 +186,17 @@ public sealed class PacketCaptureService : IDisposable
                 var normalizedPlayer = preMatchPartyPlayers.Count == 0 ? player :
                     player with { Team = IsPreMatchPartyPlayer(player.Id, player.Name) ? 1 : 2 };
                 currentMatchPlayers[player.Id] = normalizedPlayer;
+            }
+            if (preMatchPartyPlayers.Count > 0)
+            {
+                foreach (var playerId in currentMatchPlayers.Keys.ToArray())
+                {
+                    var player = currentMatchPlayers[playerId];
+                    currentMatchPlayers[playerId] = player with
+                    {
+                        Team = IsPreMatchPartyPlayer(player.Id, player.Name) ? 1 : 2
+                    };
+                }
             }
             var hasBothTeams = currentMatchPlayers.Values.Any(player => player.Team == 1) &&
                                currentMatchPlayers.Values.Any(player => player.Team == 2);
@@ -200,12 +211,12 @@ public sealed class PacketCaptureService : IDisposable
                 inMatch = true;
                 if (waitingRoomPlayers.Count > 0) CompleteMatchRosterFromWaitingRoom();
                 var roster = currentMatchPlayers.Values.OrderBy(player => player.Team).ThenBy(player => player.Name).ToArray();
-                DiagnosticLog.Write("MATCH", $"players={roster.Length} roster=[{string.Join(" | ", roster.Select(player => $"{player.Name}:{player.Id}:T{player.Team}"))}]");
+                DiagnosticLog.Write("MATCH", "State updated");
                 LobbyChanged?.Invoke(new LobbySnapshot(null, roster.Select(player => player.Name).ToArray(),
                     MatchPlayers: roster, CandidateMaps: currentCandidateMaps.ToArray()));
                 return;
             }
-            DiagnosticLog.Write("LOBBY", $"single-team structured players=[{string.Join(" | ", structuredPlayers.Select(player => $"{player.Name}:{player.Id}:T{player.Team}"))}]");
+            DiagnosticLog.Write("LOBBY", "State updated");
         }
         // Close-channel packets are also emitted when auxiliary channels rotate.
         // Prefer the game's explicit lobby lifecycle log whenever it is available.
@@ -287,7 +298,7 @@ public sealed class PacketCaptureService : IDisposable
                 ? currentPlayers.Take(64).ToArray()
                 : currentPlayers.Where(name => !name.Equals(localPlayerName, StringComparison.OrdinalIgnoreCase))
                     .Take(63).Prepend(localPlayerName).ToArray();
-            DiagnosticLog.Write("PACKET", $"room={currentRoomName ?? "-"} marker={lobby.HasLobbyMarker} instance={lobby.HasInstanceMarker} candidates=[{string.Join(" | ", names)}] visible=[{string.Join(" | ", visiblePlayers)}]");
+            DiagnosticLog.Write("PACKET", "State updated");
             LobbyChanged?.Invoke(new LobbySnapshot(currentRoomName, visiblePlayers, hasLobbySessionMarker,
                 PlayersAreTrusted: currentRosterTrusted,
                 IdentifiedPlayers: currentMatchPlayers.Values.ToArray(), CandidateMaps: currentCandidateMaps.ToArray()));
@@ -352,6 +363,7 @@ public sealed class PacketCaptureService : IDisposable
             var sawWaitingRoomPlayer = false;
             var sawGameRoomEntered = false;
             var sawGameRoomRoster = false;
+            var gameRoomRoster = new List<MatchPlayer>();
             string? line;
             while ((line = reader.ReadLine()) is not null)
             {
@@ -363,10 +375,7 @@ public sealed class PacketCaptureService : IDisposable
                 {
                     var name = gameRoomPlayer.Groups["name"].Value.Trim();
                     var packetTeam = gameRoomPlayer.Groups["team"].Value.Equals("Alpha", StringComparison.OrdinalIgnoreCase) ? 1 : 2;
-                    var team = preMatchPartyPlayers.Count > 0
-                        ? (IsPreMatchPartyPlayer(gameRoomPlayerId, name) ? 1 : 2)
-                        : packetTeam;
-                    currentMatchPlayers[gameRoomPlayerId] = new MatchPlayer(gameRoomPlayerId, name, team);
+                    gameRoomRoster.Add(new MatchPlayer(gameRoomPlayerId, name, packetTeam));
                     waitingRoomPlayers[gameRoomPlayerId] = name;
                     sawGameRoomRoster = true;
                 }
@@ -387,7 +396,7 @@ public sealed class PacketCaptureService : IDisposable
                     {
                         currentCandidateMaps.Clear();
                         foreach (var map in detected) currentCandidateMaps.Add(map);
-                        DiagnosticLog.Write("MAP", $"최종 맵=[{string.Join(" | ", currentCandidateMaps)}]");
+                        DiagnosticLog.Write("MAP", "State updated");
                     }
                 }
                 var waitingRoomPlayer = Regex.Match(line,
@@ -410,18 +419,23 @@ public sealed class PacketCaptureService : IDisposable
                         preMatchPartyPlayers.Clear();
                         if (!string.Equals(currentLobbyId, eventLobbyId, StringComparison.Ordinal))
                         {
-                            // A new lobby can follow an Exited event whose LobbyId is 0.
-                            // Nothing from the previous lobby is valid in the new room;
-                            // its structured roster will arrive again after Entered.
-                            trustedLobbyPlayers.Clear();
-                            currentPlayers.Clear();
-                            pendingPlayers.Clear();
-                            currentMatchPlayers.Clear();
-                            waitingRoomPlayers.Clear();
-                            currentCandidateMaps.Clear();
-                            currentRoomName = null;
-                            currentRosterTrusted = false;
-                            DiagnosticLog.Write("LOBBY", $"새 로비 전환 old={currentLobbyId ?? "-"} new={eventLobbyId}");
+                            // The roster packet often arrives a few seconds before the
+                            // matching Entered log line. Preserve that fresh roster; when
+                            // Entered arrives first, clear stale data and wait for packets.
+                            var hasFreshPacketRoster = currentPlayers.Count > 0 &&
+                                DateTime.UtcNow - lastLobbyMarkerUtc <= TimeSpan.FromSeconds(12);
+                            if (!hasFreshPacketRoster)
+                            {
+                                trustedLobbyPlayers.Clear();
+                                currentPlayers.Clear();
+                                pendingPlayers.Clear();
+                                currentMatchPlayers.Clear();
+                                waitingRoomPlayers.Clear();
+                                currentCandidateMaps.Clear();
+                                currentRoomName = null;
+                                currentRosterTrusted = false;
+                            }
+                            DiagnosticLog.Write("LOBBY", "State updated");
                         }
                         currentLobbyId = eventLobbyId;
                         pendingLobbyExitUtc = null;
@@ -461,6 +475,23 @@ public sealed class PacketCaptureService : IDisposable
                     shouldEndMatch = true;
             }
             monitoredGameLogPosition = stream.Position;
+            if (gameRoomRoster.Count > 0)
+            {
+                var partyPacketTeam = preMatchPartyPlayers.Count == 0 ? (int?)null : gameRoomRoster
+                    .Where(player => IsPreMatchPartyPlayer(player.Id, player.Name))
+                    .GroupBy(player => player.Team)
+                    .OrderByDescending(group => group.Count())
+                    .Select(group => (int?)group.Key)
+                    .FirstOrDefault();
+                foreach (var player in gameRoomRoster)
+                {
+                    var team = partyPacketTeam is int localPacketTeam
+                        ? (player.Team == localPacketTeam ? 1 : 2)
+                        : player.Team;
+                    currentMatchPlayers[player.Id] = player with { Team = team };
+                }
+                DiagnosticLog.Write("MATCH", "State updated");
+            }
             if (sawWaitingRoomPlayer && inMatch) CompleteMatchRosterFromWaitingRoom();
             if (sawGameRoomRoster && currentMatchPlayers.Count > 0)
             {
@@ -489,15 +520,15 @@ public sealed class PacketCaptureService : IDisposable
                     ? currentPlayers.Take(64).ToArray()
                     : currentPlayers.Where(name => !name.Equals(localPlayerName, StringComparison.OrdinalIgnoreCase))
                         .Take(63).Prepend(localPlayerName).ToArray();
-                DiagnosticLog.Write("LOBBY", $"로그 명단 갱신 joined=[{string.Join(" | ", joinedPlayers)}] left=[{string.Join(" | ", leftPlayers)}]");
+                DiagnosticLog.Write("LOBBY", "State updated");
                 LobbyChanged?.Invoke(new LobbySnapshot(currentRoomName, visiblePlayers, PlayersAreTrusted: true,
                     IdentifiedPlayers: currentMatchPlayers.Values.ToArray(), CandidateMaps: currentCandidateMaps.ToArray()));
             }
             if (shouldEndMatch && inMatch) EndMatch("게임 종료 로그 감지");
         }
-        catch (Exception ex)
+        catch (Exception)
         {
-            DiagnosticLog.Write("CAPTURE", "게임 로그 감시 실패: " + ex.Message);
+            DiagnosticLog.Write("CAPTURE", "Operation failed");
         }
     }
 
@@ -539,7 +570,7 @@ public sealed class PacketCaptureService : IDisposable
         foreach (var player in currentMatchPlayers.Values)
             if (currentPlayers.Contains(player.Name) || trustedLobbyPlayers.ContainsKey(player.Name))
                 preMatchPartyPlayers[player.Id] = player.Name;
-        DiagnosticLog.Write("MATCH", $"사전 로비 아군 저장 count={preMatchPartyPlayers.Count} players=[{string.Join(" | ", preMatchPartyPlayers.Select(item => $"{item.Value}:{item.Key}"))}]");
+        DiagnosticLog.Write("MATCH", "State updated");
     }
 
     private bool IsPreMatchPartyPlayer(long id, string name) =>
@@ -550,8 +581,9 @@ public sealed class PacketCaptureService : IDisposable
     private void EmitCompletedMatchRoster(string reason)
     {
         var roster = currentMatchPlayers.Values.OrderBy(item => item.Team).ThenBy(item => item.Name).ToArray();
-        DiagnosticLog.Write("MATCH", $"{reason} total={roster.Length}");
-        LobbyChanged?.Invoke(new LobbySnapshot(null, roster.Select(item => item.Name).ToArray(), MatchPlayers: roster));
+        DiagnosticLog.Write("MATCH", "State updated");
+        LobbyChanged?.Invoke(new LobbySnapshot(null, roster.Select(item => item.Name).ToArray(),
+            MatchPlayers: roster, MatchRosterConfirmed: true));
     }
 
     private void FinalizePendingLobbyExit()
@@ -564,7 +596,7 @@ public sealed class PacketCaptureService : IDisposable
 
     private void EndLobby(string reason)
     {
-        DiagnosticLog.Write("LOBBY", reason);
+        DiagnosticLog.Write("LOBBY", "State updated");
         currentPlayers.Clear();
         pendingPlayers.Clear();
         trustedLobbyPlayers.Clear();
@@ -582,7 +614,7 @@ public sealed class PacketCaptureService : IDisposable
 
     private void EndMatch(string reason)
     {
-        DiagnosticLog.Write("MATCH", reason);
+        DiagnosticLog.Write("MATCH", "State updated");
         currentPlayers.Clear();
         pendingPlayers.Clear();
         trustedLobbyPlayers.Clear();

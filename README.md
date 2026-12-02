@@ -16,6 +16,7 @@ A Windows desktop app that detects players in Broken Arrow multiplayer lobbies a
 - Recovers missing match players from the GameRoom roster log
 - Exports diagnostic information to a TXT file
 - Detects the Steam installation automatically and supports manual path selection
+- Lists local replays and displays Black Coast matches with a timeline, playback speeds, and player-colored unit markers
 
 ## Usage
 
@@ -24,6 +25,8 @@ A Windows desktop app that detects players in Broken Arrow multiplayer lobbies a
 3. Start Broken Arrow and join a multiplayer lobby.
 
 The tracker uses the built-in Windows `pktmon` utility for packet detection, so administrator privileges are required. No additional packet-capture driver is installed.
+
+Open **Replay Analysis** to choose a saved replay. You can change the replay folder in Settings. The map uses checkpoint and decoded position data, with estimated movement between some recorded points. Unit transport and building transitions are still partial. Map imagery is sourced from Broken Arrow Stats and unit thumbnails from BA ReCard.
 
 ## Requirements
 
