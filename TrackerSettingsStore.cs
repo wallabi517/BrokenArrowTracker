@@ -38,7 +38,7 @@ public sealed class TrackerSettingsStore
         if (validated is null) return false;
         SteamPath = validated;
         try { Directory.CreateDirectory(Path.GetDirectoryName(FilePath)!); Save(); } catch { }
-        DiagnosticLog.Write("SETTINGS", "State updated");
+        DiagnosticLog.Write("SETTINGS", $"Steam path={SteamPath}");
         return true;
     }
 

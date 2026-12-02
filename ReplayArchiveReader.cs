@@ -10,7 +10,8 @@ internal sealed record ReplayPosition(long TimeMs, float X, float Y, float Z);
 internal sealed record ReplayArchive(string Path, int MapId, string MapName, double DurationSeconds,
     IReadOnlyDictionary<long, ReplayPlayer> Players, IReadOnlyList<ReplayFrame> Frames,
     IReadOnlyDictionary<long, int> MessagesPerSecond, IReadOnlyDictionary<long, List<ReplayPosition>> Positions,
-    IReadOnlyDictionary<long, long> DeathTimes);
+    IReadOnlyDictionary<long, long> DeathTimes, IReadOnlyDictionary<long, ReplayUnit> UnitIdentities,
+    IReadOnlyDictionary<long, long> InitiallyEmbarkedUntil);
 
 internal static class ReplayArchiveReader
 {
@@ -27,18 +28,38 @@ internal static class ReplayArchiveReader
         var players = ReadPlayers(archive);
         var frames = ReadFrames(archive);
         using var model = ReadJson(archive, "replay_model.json");
-        var units = model.RootElement.GetProperty("Details").GetProperty("Units")
-            .EnumerateObject().Select(unit => unit.Value.GetProperty("NetId").GetInt64()).ToHashSet();
+        var details = model.RootElement.GetProperty("Details");
+        var infos = details.GetProperty("UnitInfos");
+        var identities = new Dictionary<long, ReplayUnit>();
+        foreach (var item in details.GetProperty("Units").EnumerateObject())
+        {
+            var entry = item.Value;
+            var id = entry.GetProperty("NetId").GetInt64();
+            var index = entry.GetProperty("InfoIndex").GetInt32();
+            var owner = entry.GetProperty("ClientId").GetInt64();
+            if (index < 0 || index >= infos.GetArrayLength() || !players.ContainsKey(owner)) continue;
+            var type = infos[index].GetProperty("UnitId").GetInt32();
+            identities[id] = new ReplayUnit(id, owner, type, float.NaN, float.NaN, float.NaN);
+        }
         var positions = new Dictionary<long, List<ReplayPosition>>();
         var victims = model.RootElement.GetProperty("Details").GetProperty("UnitDeaths")
             .EnumerateArray().Select(item => item.GetProperty("VictimNetId").GetInt64()).ToHashSet();
         var deaths = new Dictionary<long, long>();
-        var counts = ReadSession(archive, units, positions, victims, deaths);
-        return new ReplayArchive(path, mapId, mapName, duration, players, frames, counts, positions, deaths);
+        var embarked = new Dictionary<long, ReplayPosition>();
+        var counts = ReadSession(archive, identities.Keys.ToHashSet(), positions, victims, deaths, embarked);
+        var embarkedUntil = embarked.ToDictionary(pair => pair.Key, pair =>
+            positions.GetValueOrDefault(pair.Key)?.FirstOrDefault(position =>
+            {
+                var dx = position.X - pair.Value.X;
+                var dz = position.Z - pair.Value.Z;
+                return position.TimeMs > pair.Value.TimeMs && dx * dx + dz * dz >= 400;
+            })?.TimeMs ?? long.MaxValue);
+        return new ReplayArchive(path, mapId, mapName, duration, players, frames, counts, positions, deaths, identities, embarkedUntil);
     }
 
     private static Dictionary<long, int> ReadSession(ZipArchive archive, HashSet<long> units,
-        Dictionary<long, List<ReplayPosition>> positions, HashSet<long> victims, Dictionary<long, long> deaths)
+        Dictionary<long, List<ReplayPosition>> positions, HashSet<long> victims, Dictionary<long, long> deaths,
+        Dictionary<long, ReplayPosition> embarked)
     {
         var counts = new Dictionary<long, int>();
         var entry = archive.GetEntry("stream/session.bin");
@@ -60,12 +81,20 @@ internal static class ReplayArchiveReader
             counts[second] = counts.GetValueOrDefault(second) + 1;
             if (cursor >= payload.Length || payload[cursor++] != 26 ||
                 !TryReadVarint(payload, ref cursor, out var bodyLength) ||
-                bodyLength != (ulong)(payload.Length - cursor) || bodyLength < 5 ||
-                payload[cursor + 1] != 0) continue;
+                bodyLength != (ulong)(payload.Length - cursor) || bodyLength < 5) continue;
+            if (payload[cursor] == 0xD6)
+            {
+                if (BitConverter.ToUInt16(payload, cursor + 1) == bodyLength - 3)
+                    ReadTransformBatch(payload, cursor + 3, (long)timestamp, units, positions);
+                continue;
+            }
+            if (payload[cursor + 1] != 0) continue;
             var size = BitConverter.ToUInt16(payload, cursor + 2);
             if (size != bodyLength - 4) continue;
             if (payload[cursor] == 0xD1)
                 ReadPositionUpdates(payload, cursor + 4, (long)timestamp, units, positions);
+            else if (payload[cursor] == 0xD2)
+                ReadUnitSpawn(payload, cursor + 4, (long)timestamp, units, positions, embarked);
             else if (payload[cursor] == 0xD4 && payload[cursor + 4] == 8)
             {
                 cursor += 5;
@@ -75,6 +104,79 @@ internal static class ReplayArchiveReader
             }
         }
         return counts;
+    }
+
+    private static void ReadUnitSpawn(byte[] data, int cursor, long time, HashSet<long> units,
+        Dictionary<long, List<ReplayPosition>> positions, Dictionary<long, ReplayPosition> embarked)
+    {
+        if (cursor > data.Length - 7 || data[cursor] != 0xFD || data[cursor + 1] != 5 ||
+            data[cursor + 2] != 4 || !data.AsSpan(cursor + 3, 4).SequenceEqual("Unit"u8)) return;
+        cursor += 7;
+        if (!TryReadVarint(data, ref cursor, out var encoded) || (encoded & 1) != 0 ||
+            !TryReadVarint(data, ref cursor, out _) ||
+            !TryReadVarint(data, ref cursor, out var size) || data.Length - cursor < 12 ||
+            size > (ulong)(data.Length - cursor - 12)) return;
+        var id = (long)(encoded >> 1);
+        if (!units.Contains(id)) return;
+        var end = cursor + (int)size;
+        TryParseUnitPayload(data, cursor, end, out _, out _, out _, out var parent);
+        cursor = end;
+        var point = new Point3(BitConverter.ToSingle(data, cursor), BitConverter.ToSingle(data, cursor + 4),
+            BitConverter.ToSingle(data, cursor + 8), true);
+        if (!IsMapPosition(point)) return;
+        var position = new ReplayPosition(time, point.X, point.Y, point.Z);
+        AddPosition(positions, id, position);
+        if (parent != id && units.Contains(parent)) embarked.TryAdd(id, position);
+    }
+
+    private static void ReadTransformBatch(byte[] data, int cursor, long time, HashSet<long> units,
+        Dictionary<long, List<ReplayPosition>> positions)
+    {
+        if (!TryReadVarint(data, ref cursor, out _) || !TryReadVarint(data, ref cursor, out _) ||
+            !TryReadVarint(data, ref cursor, out var count) || count > (ulong)((data.Length - cursor) / 2)) return;
+        var pending = new Dictionary<long, ReplayPosition>();
+        for (ulong i = 0; i < count; i++)
+        {
+            if (!TryReadVarint(data, ref cursor, out var encoded) || cursor >= data.Length) return;
+            int flags = data[cursor++];
+            ulong link = 0;
+            if (flags == 0)
+            {
+                if (cursor >= data.Length) return;
+                var mode = data[cursor++];
+                if (mode is 1 or 2)
+                {
+                    if (!TryReadVarint(data, ref cursor, out link)) return;
+                    flags = 255;
+                }
+                else if (mode != 0) return;
+            }
+            var id = (long)(encoded >> 1);
+            var known = (encoded & 1) == 0 && units.Contains(id);
+            var previous = known ? pending.GetValueOrDefault(id) ?? positions.GetValueOrDefault(id)?.LastOrDefault() : null;
+            var x = previous?.X ?? float.NaN;
+            var y = previous?.Y ?? float.NaN;
+            var z = previous?.Z ?? float.NaN;
+            for (var component = 0; component < 10; component++)
+            {
+                if ((flags & (1 << Math.Min(component, 7))) == 0) continue;
+                if (cursor > data.Length - 4) return;
+                if (component == 0) x = BitConverter.ToSingle(data, cursor);
+                if (component == 1) y = BitConverter.ToSingle(data, cursor);
+                if (component == 2) z = BitConverter.ToSingle(data, cursor);
+                cursor += 4;
+            }
+            if (known && link == 0 && (flags & 7) != 0 && IsMapPosition(new Point3(x, y, z, true)))
+                pending[id] = new ReplayPosition(time, x, y, z);
+        }
+        if (cursor != data.Length) return;
+        foreach (var (id, position) in pending) AddPosition(positions, id, position);
+    }
+
+    private static void AddPosition(Dictionary<long, List<ReplayPosition>> positions, long id, ReplayPosition position)
+    {
+        if (!positions.TryGetValue(id, out var track)) positions[id] = track = [];
+        track.Add(position);
     }
 
     private static void ReadPositionUpdates(byte[] data, int start, long time, HashSet<long> units,
@@ -230,7 +332,7 @@ internal static class ReplayArchiveReader
                 TryReadPosition(data, cursor, cursor + (int)length, out position);
                 cursor += (int)length;
             }
-            else if (field == 10 && wire == 2)
+            else if (field == 9 && wire == 2)
             {
                 if (!TryReadVarint(data, ref cursor, out var linkLength) || linkLength > (ulong)(end - cursor)) return false;
                 var linkEnd = cursor + (int)linkLength;
@@ -318,7 +420,7 @@ internal static class ReplayArchiveReader
     }
 
     private static bool IsMapPosition(Point3 point) => point.Found && float.IsFinite(point.X) && float.IsFinite(point.Y) &&
-        float.IsFinite(point.Z) && point.X is >= -1000 and <= 12000 && point.Z is >= -1000 and <= 9000;
+        float.IsFinite(point.Z) && point.X is >= -1000 and <= 15000 && point.Z is >= -1000 and <= 12000;
 
     private static JsonDocument ReadJson(ZipArchive archive, string path)
     {

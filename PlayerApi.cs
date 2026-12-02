@@ -22,14 +22,17 @@ public sealed class PlayerApi
         {
             if (cache.TryGetValue(key, out cached) && cached.ExpiresUtc > DateTime.UtcNow) return cached.Result;
             var result = await SearchCoreAsync(name.Trim(), playerId, ct);
-            DiagnosticLog.Write("BATRACE", "State updated");
+            DiagnosticLog.Write("BATRACE", result is null ? $"not-found name={name} id={playerId ?? "-"}" :
+                $"matched query={name} id={playerId ?? "-"} name={result.Name} steam={result.SteamId ?? "-"} " +
+                $"kd={result.Kd?.ToString("0.00") ?? "-"} turtle={result.TurtleIndex?.ToString("0.0") ?? "-"} " +
+                $"recent={result.RecentWins ?? 0}W/{result.RecentLosses ?? 0}L/{result.RecentDraws ?? 0}D/{result.RecentGames ?? 0}");
             cache[key] = new CacheEntry(result, DateTime.UtcNow.Add(result is null ? TimeSpan.FromSeconds(30) : TimeSpan.FromMinutes(5)));
             return result;
         }
         catch (OperationCanceledException) { throw; }
-        catch (Exception)
+        catch (Exception ex)
         {
-            DiagnosticLog.Write("BATRACE", "Operation failed");
+            DiagnosticLog.Write("BATRACE", $"error name={key} message={ex.Message}");
             throw;
         }
         finally { requestSlots.Release(); }
@@ -98,9 +101,9 @@ public sealed class PlayerApi
                 recent.Wins, recent.Losses, recent.Draws, recent.Games);
         }
         catch (OperationCanceledException) { throw; }
-        catch (Exception)
+        catch (Exception ex)
         {
-            DiagnosticLog.Write("BATRACE", "Operation failed");
+            DiagnosticLog.Write("BATRACE", $"detail-error id={id} message={ex.Message}");
             return new DetailedStats(null, null, null, null, null, null, null, null, null, null, null);
         }
     }

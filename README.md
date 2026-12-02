@@ -16,7 +16,7 @@ A Windows desktop app that detects players in Broken Arrow multiplayer lobbies a
 - Recovers missing match players from the GameRoom roster log
 - Exports diagnostic information to a TXT file
 - Detects the Steam installation automatically and supports manual path selection
-- Lists local replays and displays Black Coast matches with a timeline, playback speeds, and player-colored unit markers
+- Lists local replays and includes 22 multiplayer maps with a timeline, playback speeds, and player-colored unit markers
 
 ## Usage
 
@@ -26,9 +26,11 @@ A Windows desktop app that detects players in Broken Arrow multiplayer lobbies a
 
 The tracker uses the built-in Windows `pktmon` utility for packet detection, so administrator privileges are required. No additional packet-capture driver is installed.
 
-Open **Replay Analysis** to choose a saved replay. You can change the replay folder in Settings. The map uses checkpoint and decoded position data, with estimated movement between some recorded points. Unit transport and building transitions are still partial. Map imagery is sourced from Broken Arrow Stats and unit thumbnails from BA ReCard.
+Open **Replay Analysis** to choose a saved replay. You can change the replay folder in Settings. The map uses checkpoints, unit creation records, and continuous position updates, with estimated movement between some recorded points. Unit transport and building transitions are still partial. Map imagery is sourced from [Broken Arrow Stats](https://brokenarrowstats.com/maps/) and unit thumbnails from [BA ReCard](https://johnjinhm.github.io/BA-ReCard/).
 
 ## Requirements
+
+The replay core is in `ReplayArchiveReader.cs` and `ReplayTimeline.cs`. Both files compile in a plain .NET project without WinForms. Call `ReplayArchiveReader.Read(path)` to load a local archive, then `ReplayTimeline.At(replay, timeMs)` to resolve a time in replay milliseconds. Rendering, map assets, and thumbnails are handled separately by the desktop app.
 
 - Windows x64
 - .NET 10 Windows Desktop Runtime x64

@@ -28,7 +28,7 @@ public sealed class PlayerNotesStore
             notes[key] = new PlayerNote(player.Name, player.SteamId, reason, created, DateTimeOffset.Now);
             Persist();
         }
-        DiagnosticLog.Write("NOTE", "State updated");
+        DiagnosticLog.Write("NOTE", $"비추천 저장 name={player.Name} steam={player.SteamId ?? "-"}");
     }
 
     public void Remove(PlayerResult player)
@@ -38,7 +38,7 @@ public sealed class PlayerNotesStore
             if (!notes.Remove(Key(player))) return;
             Persist();
         }
-        DiagnosticLog.Write("NOTE", "State updated");
+        DiagnosticLog.Write("NOTE", $"비추천 삭제 name={player.Name} steam={player.SteamId ?? "-"}");
     }
 
     private static string Key(PlayerResult player) => !string.IsNullOrWhiteSpace(player.SteamId)
@@ -53,7 +53,7 @@ public sealed class PlayerNotesStore
             var loaded = JsonSerializer.Deserialize<Dictionary<string, PlayerNote>>(File.ReadAllText(path));
             if (loaded is not null) notes = new Dictionary<string, PlayerNote>(loaded, StringComparer.OrdinalIgnoreCase);
         }
-        catch (Exception) { DiagnosticLog.Write("NOTE", "비추천 기록 읽기 실패"); }
+        catch (Exception ex) { DiagnosticLog.Write("NOTE", "비추천 기록 읽기 실패: " + ex.Message); }
     }
 
     private void Persist()

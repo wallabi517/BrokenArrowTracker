@@ -301,7 +301,7 @@ public sealed class MainForm : Form
             return;
         }
         var normalized = names.Distinct(StringComparer.OrdinalIgnoreCase).Take(64).ToArray();
-        DiagnosticLog.Write(lobby.IsMatch ? "MATCH" : "LOBBY", "State updated");
+        DiagnosticLog.Write(lobby.IsMatch ? "MATCH" : "LOBBY", $"room={lobby.RoomName ?? "-"} marker={lobby.HasLobbyMarker} candidates=[{string.Join(" | ", normalized)}]");
         if (!force && !mapsChanged && normalized.SequenceEqual(lastNames, StringComparer.OrdinalIgnoreCase) &&
             string.Equals(lobby.RoomName, lastRoomName, StringComparison.OrdinalIgnoreCase) &&
             DateTime.UtcNow - lastLookupUtc < TimeSpan.FromSeconds(30)) return;
@@ -383,7 +383,7 @@ public sealed class MainForm : Form
             return (Name: name, Player: player);
         }).Where(item => item.Player is not null).Take(lobby.IsMatch ? 10 : 12).ToArray();
         if (!lobby.IsMatch) capture.SetVerifiedLobbyPlayers(orderedRoster.Select(item => item.Name));
-        DiagnosticLog.Write("BATRACE", "State updated");
+        DiagnosticLog.Write("BATRACE", $"verified=[{string.Join(" | ", orderedRoster.Select(item => item.Name))}] rejected=[{string.Join(" | ", normalized.Except(orderedRoster.Select(item => item.Name), StringComparer.OrdinalIgnoreCase))}]");
         if (orderedRoster.Length == 0)
         {
             connection.Text = "BATrace 조회 결과 없음";

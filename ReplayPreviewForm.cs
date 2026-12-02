@@ -36,7 +36,11 @@ internal sealed class ReplayPreviewForm : Form
     private readonly Dictionary<int, Image> unitImages = new();
     private readonly CancellationTokenSource imageLifetime = new();
     private readonly Dictionary<int, int> unitCategories = new();
-    private sealed record UnitImageEntry(int Id, string? ThumbnailFileName, int CategoryType);
+    private readonly Dictionary<int, string> unitNames = new()
+    {
+        [169] = "Su-35S", [264] = "RQ-4 Global Hawk", [289] = "F-15EX Eagle II"
+    };
+    private sealed record UnitImageEntry(int Id, string? ThumbnailFileName, int CategoryType, int Type, string? Name);
     private Button? playButton;
     private TableLayoutPanel? layoutRoot;
     private ReplayArchive? loadedReplay;
@@ -158,9 +162,11 @@ internal sealed class ReplayPreviewForm : Form
         {
             var replay = await Task.Run(() => ReplayArchiveReader.Read(path));
             if (IsDisposed) return;
-            if (replay.MapId != 4) throw new InvalidDataException("현재 지도 표시는 검은 해안만 지원합니다.");
+            var definition = ReplayMapCatalog.Find(replay.MapId, replay.MapName)
+                ?? throw new InvalidDataException($"지원 지도 목록에 없습니다. {replay.MapName} ({replay.MapId})");
+            map.SetMap(definition);
             loadedReplay = replay;
-            matchTitle.Text = $"{(replay.MapId == 4 ? "검은 해안" : replay.MapName)} · 5v5";
+            matchTitle.Text = definition.Name;
             matchSubtitle.Text = $"{Path.GetFileName(path)} · 1초 탐색 · 위치는 체크포인트 기준";
             timelineSlider.Maximum = Math.Max(0, (int)Math.Ceiling(replay.DurationSeconds));
             timelineSlider.Value = 0;
@@ -169,14 +175,14 @@ internal sealed class ReplayPreviewForm : Form
             playbackMs = 0;
             ShowFrame(0);
             _ = LoadUnitImagesAsync(replay);
-            DiagnosticLog.Write("REPLAY", "State updated");
+            DiagnosticLog.Write("REPLAY", $"loaded={Path.GetFileName(path)} map={replay.MapName} frames={replay.Frames.Count} unitCounts=[{string.Join(',', replay.Frames.Select(frame => frame.Units.Count))}]");
         }
         catch (Exception ex)
         {
             if (IsDisposed) return;
             matchTitle.Text = "리플레이를 읽을 수 없습니다";
             matchSubtitle.Text = ex.Message;
-            DiagnosticLog.Write("REPLAY", "Operation failed");
+            DiagnosticLog.Write("REPLAY", $"load-failed={Path.GetFileName(path)} error={ex.Message}");
         }
         finally { loading = false; }
     }
@@ -188,9 +194,13 @@ internal sealed class ReplayPreviewForm : Form
         {
             var catalog = await UnitImageHttp.GetFromJsonAsync<UnitImageEntry[]>("data/tables/Units.json", token);
             if (catalog is null || IsDisposed || loadedReplay != replay) return;
-            var ids = replay.Frames.SelectMany(frame => frame.Units).Select(unit => unit.UnitTypeId).ToHashSet();
+            var ids = replay.Frames.SelectMany(frame => frame.Units).Concat(replay.UnitIdentities.Values)
+                .Select(unit => unit.UnitTypeId).ToHashSet();
             foreach (var unit in catalog.Where(unit => ids.Contains(unit.Id)))
-                unitCategories[unit.Id] = unit.CategoryType;
+            {
+                unitCategories[unit.Id] = unit.Type == 16 ? 6 : unit.Type == 8 ? 5 : unit.CategoryType;
+                if (!string.IsNullOrWhiteSpace(unit.Name)) unitNames[unit.Id] = unit.Name;
+            }
             map.Invalidate();
             var entries = catalog.Where(unit => ids.Contains(unit.Id) && !unitImages.ContainsKey(unit.Id) &&
                 !string.IsNullOrWhiteSpace(unit.ThumbnailFileName)).DistinctBy(unit => unit.Id);
@@ -235,61 +245,10 @@ internal sealed class ReplayPreviewForm : Form
     private void ShowFrame(long timeMs)
     {
         if (loadedReplay is null || loadedReplay.Frames.Count == 0) return;
-        var frame = loadedReplay.Frames.LastOrDefault(item => item.TimeMs <= timeMs)
-            ?? new ReplayFrame(0, []);
-        var nextFrame = loadedReplay.Frames.FirstOrDefault(item => item.TimeMs > timeMs);
-        var nextUnits = nextFrame?.Units.ToDictionary(unit => unit.NetId);
-        var currentIds = frame.Units.Select(unit => unit.NetId).ToHashSet();
-        var visibleUnits = frame.Units.Select(unit => (Unit: unit, InitialTime: frame.TimeMs)).ToList();
-        if (nextFrame is not null)
-        {
-            foreach (var unit in nextFrame.Units)
-            {
-                if (currentIds.Contains(unit.NetId) ||
-                    !loadedReplay.Positions.TryGetValue(unit.NetId, out var upcomingTrack)) continue;
-                var first = upcomingTrack.FirstOrDefault(item => item.TimeMs > frame.TimeMs && item.TimeMs <= timeMs);
-                if (first is null) continue;
-                visibleUnits.Add((unit with { X = first.X, Y = first.Y, Z = first.Z }, first.TimeMs));
-            }
-        }
-        var units = visibleUnits.Where(entry =>
-            !loadedReplay.DeathTimes.TryGetValue(entry.Unit.NetId, out var death) || death > timeMs).Select(entry =>
-        {
-            var unit = entry.Unit;
-            loadedReplay.Positions.TryGetValue(unit.NetId, out var track);
-            var before = track?.LastOrDefault(item => item.TimeMs > entry.InitialTime && item.TimeMs <= timeMs)
-                ?? new ReplayPosition(entry.InitialTime, unit.X, unit.Y, unit.Z);
-            var after = track?.FirstOrDefault(item => item.TimeMs > timeMs);
-            var endsAtCheckpoint = false;
-            if (nextFrame is not null && (after is null || after.TimeMs >= nextFrame.TimeMs))
-            {
-                after = nextUnits!.TryGetValue(unit.NetId, out var next)
-                    ? new ReplayPosition(nextFrame.TimeMs, next.X, next.Y, next.Z) : null;
-                endsAtCheckpoint = after is not null;
-            }
-            if (after is not null)
-            {
-                var gap = (after.TimeMs - before.TimeMs) / 1000d;
-                var dx = after.X - before.X;
-                var dz = after.Z - before.Z;
-                var category = unitCategories.GetValueOrDefault(unit.UnitTypeId);
-                var speedLimit = category == 6 ? 800 : category == 5 ? 150 : 75;
-                // A checkpoint is the next known position for units with sparse updates.
-                // Bridge to it at plausible speeds so those units do not all jump at the boundary.
-                if (gap <= 0 || (!endsAtCheckpoint && gap > 12) ||
-                    dx * dx + dz * dz > Math.Pow(speedLimit * gap, 2))
-                    after = null;
-            }
-            var fraction = after is null ? 0f : (float)((double)(timeMs - before.TimeMs) / (after.TimeMs - before.TimeMs));
-            return after is null ? unit with { X = before.X, Y = before.Y, Z = before.Z } : unit with
-            {
-                X = before.X + (after.X - before.X) * fraction,
-                Y = before.Y + (after.Y - before.Y) * fraction,
-                Z = before.Z + (after.Z - before.Z) * fraction
-            };
-        }).ToArray();
-        map.SetReplayFrame(frame with { Units = units }, loadedReplay.Players, playerColors, unitImages);
+        var frame = ReplayTimeline.At(loadedReplay, timeMs, id => unitCategories.GetValueOrDefault(id));
+        map.SetReplayFrame(frame, loadedReplay.Players, playerColors, unitImages);
         map.UnitCategories = unitCategories;
+        map.UnitNames = unitNames;
         clock.Text = $"{FormatTime(timeMs / 1000d)} / {FormatTime(loadedReplay.DurationSeconds)}";
         matchSubtitle.Text = "기록된 좌표 사이의 이동은 추정값입니다. · 이미지 BA ReCard";
     }
@@ -424,22 +383,11 @@ internal sealed class ReplayPreviewForm : Form
 
     private sealed class ReplayMap : Control
     {
-        private static readonly Image? BlackCoastMap = LoadMap();
-        private static readonly (string Label, PointF Center)[] BlackCoastObjectives =
-        {
-            ("A", new PointF(.5769856f, .3923383f)),
-            ("B", new PointF(.4296378f, .4573317f)),
-            ("C", new PointF(.5661956f, .5120917f)),
-            ("D", new PointF(.4774278f, .3189417f)),
-            ("E", new PointF(.8102133f, .6166333f)),
-            ("F", new PointF(.6681811f, .6372183f)),
-            ("G", new PointF(.7768367f, .4542317f)),
-            ("H", new PointF(.3313289f, .0873250f)),
-            ("I", new PointF(.1995200f, .3522133f)),
-            ("J", new PointF(.1195678f, .0898933f))
-        };
+        private Image? mapImage;
+        private ReplayMapDefinition? definition;
         private enum UnitKind { Unknown, Infantry, Tank, Artillery, Helicopter, Aircraft }
         public IReadOnlyDictionary<int, int>? UnitCategories;
+        public IReadOnlyDictionary<int, string>? UnitNames;
         private RectangleF baseMapArea;
         private RectangleF mapArea;
         private ReplayFrame? replayFrame;
@@ -480,19 +428,20 @@ internal sealed class ReplayPreviewForm : Form
         protected override void OnPaint(PaintEventArgs e)
         {
             base.OnPaint(e); var g = e.Graphics; g.SmoothingMode = SmoothingMode.AntiAlias;
-            baseMapArea = FitMapArea(BlackCoastMap?.Size ?? new Size(1200, 800));
+            baseMapArea = FitMapArea(mapImage?.Size ?? new Size(1200, 800));
             mapArea = TransformedMapArea();
-            if (BlackCoastMap is not null)
+            if (mapImage is not null)
             {
                 g.InterpolationMode = InterpolationMode.HighQualityBicubic;
-                g.DrawImage(BlackCoastMap, mapArea);
+                g.DrawImage(mapImage, mapArea);
             }
             using var grid = new Pen(Color.FromArgb(26, 255, 255, 255));
             for (var i = 1; i < 12; i++) g.DrawLine(grid, mapArea.Left + mapArea.Width * i / 12, mapArea.Top, mapArea.Left + mapArea.Width * i / 12, mapArea.Bottom);
             for (var i = 1; i < 8; i++) g.DrawLine(grid, mapArea.Left, mapArea.Top + mapArea.Height * i / 8, mapArea.Right, mapArea.Top + mapArea.Height * i / 8);
             if (replayFrame is not null) DrawReplayUnits(g, replayFrame);
-            foreach (var objective in BlackCoastObjectives)
-                DrawObjective(g, objective.Center.X, objective.Center.Y, objective.Label);
+            if (definition is not null)
+                foreach (var objective in definition.Objectives)
+                    DrawObjective(g, objective.U, objective.V, objective.Label[..1]);
             using var hintBackground = new SolidBrush(Color.FromArgb(205, 14, 17, 16));
             g.FillRectangle(hintBackground, 12, 48, 224, 27);
             using var hintText = new SolidBrush(Muted);
@@ -503,8 +452,11 @@ internal sealed class ReplayPreviewForm : Form
         {
             foreach (var unit in frame.Units)
             {
-                if (unit.X < 0 || unit.X > 9000 || unit.Z < 0 || unit.Z > 6000) continue;
-                var point = ToMapPoint(new PointF(unit.X / 9000f, 1f - unit.Z / 6000f));
+                if (definition is null) return;
+                var u = (unit.X - definition.West) / definition.Width;
+                var v = (definition.North - unit.Z) / definition.Height;
+                if (u is < 0 or > 1 || v is < 0 or > 1) continue;
+                var point = ToMapPoint(new PointF(u, v));
                 var team = replayPlayers?.GetValueOrDefault(unit.OwnerId)?.Team ?? 0;
                 var color = replayColors?.GetValueOrDefault(unit.OwnerId, team == 1 ? Enemy : Ally) ?? Muted;
                 var kind = UnitCategories?.GetValueOrDefault(unit.UnitTypeId) switch
@@ -532,7 +484,7 @@ internal sealed class ReplayPreviewForm : Form
                 DrawUnitMarker(g, point, kind, string.Empty, color);
                 using var text = new SolidBrush(Color.FromArgb(225, TextMain));
                 using var background = new SolidBrush(Color.FromArgb(190, Canvas));
-                var label = unit.UnitTypeId.ToString();
+                if (UnitNames?.GetValueOrDefault(unit.UnitTypeId) is not { } label) continue;
                 var size = g.MeasureString(label, new Font("Bahnschrift SemiBold", 7f));
                 g.FillRectangle(background, point.X + 15, point.Y - size.Height / 2, size.Width + 4, size.Height);
                 g.DrawString(label, new Font("Bahnschrift SemiBold", 7f), text, point.X + 17, point.Y - size.Height / 2);
@@ -595,7 +547,7 @@ internal sealed class ReplayPreviewForm : Form
 
         private void HandleMouseWheel(object? sender, MouseEventArgs e)
         {
-            baseMapArea = FitMapArea(BlackCoastMap?.Size ?? new Size(1200, 800));
+            baseMapArea = FitMapArea(mapImage?.Size ?? new Size(1200, 800));
             mapArea = TransformedMapArea();
             var anchor = new PointF((e.X - mapArea.Left) / mapArea.Width, (e.Y - mapArea.Top) / mapArea.Height);
             var oldZoom = zoom;
@@ -636,7 +588,7 @@ internal sealed class ReplayPreviewForm : Form
 
         private void ClampPan()
         {
-            baseMapArea = FitMapArea(BlackCoastMap?.Size ?? new Size(1200, 800));
+            baseMapArea = FitMapArea(mapImage?.Size ?? new Size(1200, 800));
             var maxX = Math.Max(0, baseMapArea.Width * (zoom - 1) / 2);
             var maxY = Math.Max(0, baseMapArea.Height * (zoom - 1) / 2);
             pan = new PointF(Math.Clamp(pan.X, -maxX, maxX), Math.Clamp(pan.Y, -maxY, maxY));
@@ -658,12 +610,22 @@ internal sealed class ReplayPreviewForm : Form
             return new RectangleF(available.Left + (available.Width - width) / 2, available.Top + (available.Height - height) / 2, width, height);
         }
 
-        private static Image? LoadMap()
+        public void SetMap(ReplayMapDefinition map)
         {
-            using var stream = Assembly.GetExecutingAssembly().GetManifestResourceStream("BrokenArrowSquadTracker.Assets.black-coast.png");
-            if (stream is null) return null;
+            using var stream = ReplayMapCatalog.OpenImage(map) ??
+                throw new InvalidDataException($"Map image missing: {map.Name}");
             using var source = new Bitmap(stream);
-            return new Bitmap(source);
+            var image = new Bitmap(source);
+            mapImage?.Dispose();
+            mapImage = image;
+            definition = map;
+            ResetView();
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) mapImage?.Dispose();
+            base.Dispose(disposing);
         }
     }
 }
