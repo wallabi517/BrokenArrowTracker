@@ -41,6 +41,11 @@ internal sealed class ReplayPreviewForm : Form
         [169] = "Su-35S", [264] = "RQ-4 Global Hawk", [289] = "F-15EX Eagle II"
     };
     private sealed record UnitImageEntry(int Id, string? ThumbnailFileName, int CategoryType, int Type, string? Name);
+    private sealed record UnitOption(int Id, string? Name, string? ReplaceUnitName);
+    private readonly Dictionary<int, UnitOption> unitOptions = new()
+    {
+        [1677] = new(1677, "ATACMS", "M270A1 ATACMS")
+    };
     private Button? playButton;
     private TableLayoutPanel? layoutRoot;
     private ReplayArchive? loadedReplay;
@@ -81,6 +86,7 @@ internal sealed class ReplayPreviewForm : Form
     private void ShowReplayList()
     {
         StopPlayback();
+        if (layoutRoot is not null) layoutRoot.Hide();
         var panel = new Panel { Dock = DockStyle.Fill, BackColor = Canvas, Padding = new Padding(24) };
         var list = new ListBox { Dock = DockStyle.Fill, BackColor = Surface, ForeColor = TextMain };
         var status = new Label { Dock = DockStyle.Top, Height = 32, Text = settings.ReplayPath };
@@ -95,7 +101,6 @@ internal sealed class ReplayPreviewForm : Form
         list.Items.AddRange(files.Select(path => Path.GetFileName(path)).ToArray());
         if (files.Length == 0 && status.Text == settings.ReplayPath)
             status.Text = $"리플레이 없음 · {settings.ReplayPath}";
-        if (files.Length > 0) list.SelectedIndex = 0;
         var open = MakeButton("선택한 리플레이 열기");
         open.Dock = DockStyle.Bottom;
         open.Enabled = files.Length > 0;
@@ -106,7 +111,11 @@ internal sealed class ReplayPreviewForm : Form
             panel.Enabled = false;
             await LoadReplayAsync(path);
             if (panel.IsDisposed) return;
-            if (loadedReplay?.Path == path) panel.Dispose();
+            if (loadedReplay?.Path == path)
+            {
+                layoutRoot?.Show();
+                panel.Dispose();
+            }
             else
             {
                 status.Text = matchSubtitle.Text;
@@ -115,13 +124,216 @@ internal sealed class ReplayPreviewForm : Form
         }
         open.Click += OpenSelected;
         list.DoubleClick += OpenSelected;
-        panel.Controls.Add(list);
+        var browser = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1, Margin = Padding.Empty };
+        browser.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 57));
+        browser.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 43));
+        browser.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        browser.Controls.Add(list, 0, 0);
+        browser.Controls.Add(BuildReplayMatchDetails(list, files), 1, 0);
+        panel.Controls.Add(browser);
         panel.Controls.Add(status);
         panel.Controls.Add(open);
         Controls.Add(panel);
         panel.BringToFront();
+        if (files.Length > 0) list.SelectedIndex = 0;
     }
 
+    private Control BuildReplayMatchDetails(ListBox list, string[] files)
+    {
+        var details = new Panel { Dock = DockStyle.Fill, BackColor = Surface, Padding = new Padding(16),
+            Margin = new Padding(12, 3, 3, 3), AutoScroll = true };
+        var thumbnail = new PictureBox { Dock = DockStyle.Top, Height = 196, SizeMode = PictureBoxSizeMode.Zoom,
+            BackColor = Canvas, Visible = false };
+        var title = new Label { Dock = DockStyle.Top, Height = 42, Font = new Font("Bahnschrift SemiBold", 14f),
+            TextAlign = ContentAlignment.MiddleLeft, AutoEllipsis = true, Text = "리플레이를 선택하세요" };
+        var summary = new Label { Dock = DockStyle.Top, Height = 112, ForeColor = TextMain };
+        var analysis = new Panel { Dock = DockStyle.Top, AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink, Visible = false };
+        details.Controls.AddRange([analysis, summary, title, thumbnail]);
+        CancellationTokenSource? selection = null;
+        var cache = new Dictionary<long, ReplayMatchPage>();
+        details.Disposed += (_, _) =>
+        {
+            selection?.Cancel();
+            selection?.Dispose();
+            thumbnail.Image?.Dispose();
+        };
+        list.SelectedIndexChanged += async (_, _) =>
+        {
+            selection?.Cancel();
+            selection?.Dispose();
+            selection = null;
+            var previous = thumbnail.Image;
+            thumbnail.Image = null;
+            thumbnail.Tag = null;
+            previous?.Dispose();
+            thumbnail.Visible = false;
+            analysis.Visible = false;
+            while (analysis.Controls.Count > 0) analysis.Controls[0].Dispose();
+            summary.Text = string.Empty;
+            title.Text = "리플레이를 선택하세요";
+            if (list.SelectedIndex < 0) return;
+            var path = files[list.SelectedIndex];
+            selection = new CancellationTokenSource();
+            var token = selection.Token;
+            title.Text = "리플레이 정보 확인 중…";
+            ReplayMatchFile file;
+            try
+            {
+                file = await Task.Run(() => ReplayMatchFile.Read(path), token);
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested) { return; }
+            catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or System.Text.Json.JsonException)
+            {
+                if (!token.IsCancellationRequested) title.Text = "리플레이 정보를 읽을 수 없습니다.";
+                return;
+            }
+            if (token.IsCancellationRequested) return;
+            Render(file, null, file.FightId is null ? "경기 ID 없음" : "팀 분석 불러오는 중…");
+            if (file.FightId is not long id) return;
+            try
+            {
+                if (!cache.TryGetValue(id, out var match))
+                {
+                    match = await ReplayMatchPage.FetchAsync(id, SteamIdentity.TryGetPersonaName(settings.SteamPath), token);
+                    if (match is not null) cache[id] = match;
+                }
+                if (token.IsCancellationRequested) return;
+                var hasAnalysis = match is { Players.Length: > 0 };
+                Render(file, match, hasAnalysis ? null : "팀 분석 데이터 없음");
+                if (hasAnalysis && match is not null)
+                {
+                    analysis.Controls.Add(BuildTeamAnalysis(match));
+                    analysis.Visible = true;
+                }
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+            catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException or
+                System.Text.Json.JsonException or System.Text.RegularExpressions.RegexMatchTimeoutException)
+            {
+                if (!token.IsCancellationRequested) Render(file, null, "팀 분석을 불러올 수 없습니다.");
+            }
+        };
+        return details;
+
+        void Render(ReplayMatchFile file, ReplayMatchPage? match, string? status)
+        {
+            var mapId = match is { MapId: > 0 } ? match.MapId : file.MapId;
+            var mapName = MapWinRateCatalog.FindByGameId(mapId) ?? file.MapName;
+            var map = ReplayMapCatalog.Find(mapId, mapName);
+            title.Text = ReplayMapCatalog.KoreanName(map?.Name ?? mapName);
+            if (map is not null && !Equals(thumbnail.Tag, map.Slug))
+            {
+                using var stream = ReplayMapCatalog.OpenThumbnail(map);
+                if (stream is not null)
+                {
+                    using var image = Image.FromStream(stream);
+                    var previous = thumbnail.Image;
+                    thumbnail.Image = new Bitmap(image);
+                    thumbnail.Tag = map.Slug;
+                    previous?.Dispose();
+                    thumbnail.Visible = true;
+                }
+            }
+            var alpha = match?.AlphaCountry ?? file.AlphaCountry ?? "미확인";
+            var bravo = match?.BravoCountry ?? file.BravoCountry ?? "미확인";
+            var result = match?.Winner switch
+            {
+                0 or 1 => $"{(match.Winner == 0 ? "Alpha" : "Bravo")} 승리" +
+                    (match.LocalTeam is 0 or 1 ? (match.LocalTeam == match.Winner ? " · 내 팀 승리" : " · 내 팀 패배") : ""),
+                _ => "승패 정보 없음"
+            };
+            var lines = new List<string> { $"Alpha {alpha}  vs  Bravo {bravo}", result };
+            if (match is { AlphaPoints: int a, BravoPoints: int b }) lines.Add($"팀 점수  {a:N0} : {b:N0}");
+            if ((match?.Duration ?? file.Duration) is double seconds && seconds is >= 0 and < 86400)
+                lines.Add($"경기 시간  {TimeSpan.FromSeconds(seconds):hh\\:mm\\:ss}");
+            if (match?.PlayedAt is { } date) lines.Add($"경기 일시  {date.ToLocalTime():yyyy-MM-dd HH:mm}");
+            if (file.FightId is long id) lines.Add($"경기 ID  {id}");
+            if (status is not null) lines.Add(status);
+            summary.Text = string.Join(Environment.NewLine, lines);
+            summary.Height = (summary.Font.Height + 3) * lines.Count + 8;
+        }
+    }
+
+    private static Control BuildTeamAnalysis(ReplayMatchPage match)
+    {
+        var section = new Panel { Dock = DockStyle.Top, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink };
+        var heading = LabelFor("팀 분석", 11, TextMain, true);
+        heading.AutoSize = false;
+        heading.Dock = DockStyle.Top;
+        heading.Height = 30;
+        section.Controls.AddRange([BuildTeam(1, "Bravo", match.BravoCountry, Enemy),
+            BuildTeam(0, "Alpha", match.AlphaCountry, Ally), heading]);
+        return section;
+
+        Control BuildTeam(int team, string name, string? country, Color color)
+        {
+            var players = match.Players.Where(player => player.Team == team)
+                .OrderByDescending(player => player.Destruction).ToArray();
+            var teamTitle = new Label { Dock = DockStyle.Top, Height = 27, BackColor = Raised, ForeColor = color,
+                Padding = new Padding(8, 0, 0, 0), TextAlign = ContentAlignment.MiddleLeft,
+                Text = $"{name} {country} · {players.Length}명" + (match.Winner == team ? " · 승리" : "") };
+            var grid = new DataGridView
+            {
+                Dock = DockStyle.Top, ReadOnly = true, AllowUserToAddRows = false, AllowUserToDeleteRows = false,
+                AllowUserToResizeRows = false, RowHeadersVisible = false, MultiSelect = false,
+                BackgroundColor = Surface, GridColor = Border, BorderStyle = BorderStyle.None,
+                EnableHeadersVisualStyles = false, ColumnHeadersHeight = 26,
+                ColumnHeadersHeightSizeMode = DataGridViewColumnHeadersHeightSizeMode.DisableResizing,
+                ScrollBars = ScrollBars.Horizontal, CellBorderStyle = DataGridViewCellBorderStyle.SingleHorizontal,
+                DefaultCellStyle = new DataGridViewCellStyle { BackColor = Surface, ForeColor = TextMain,
+                    SelectionBackColor = Raised, SelectionForeColor = TextMain, NullValue = "—",
+                    Alignment = DataGridViewContentAlignment.MiddleRight },
+                ColumnHeadersDefaultCellStyle = new DataGridViewCellStyle { BackColor = Raised, ForeColor = TextMain,
+                    Alignment = DataGridViewContentAlignment.MiddleRight }
+            };
+            grid.RowTemplate.Height = 24;
+            AddColumn("플레이어", 136, "", isName: true);
+            AddColumn("K/D", 48, "0.00");
+            AddColumn("격파", 62, "N0");
+            AddColumn("손실", 62, "N0");
+            AddColumn("피해량", 62, "N0");
+            AddColumn("점령", 48, "N0");
+            AddColumn("ELO 변화", 82, "+0.0;-0.0;0.0");
+            AddColumn("투입", 63, "N0");
+            AddColumn("환급", 63, "N0");
+            AddColumn("아군에 보급", 94, "N0");
+            AddColumn("아군에게 받은 보급", 126, "N0");
+            AddColumn("주력 유닛", 190, "", isText: true);
+            foreach (var player in players)
+            {
+                object?[] values = [player.Name, player.Kd, player.Destruction, player.Losses, player.Damage, player.Objectives,
+                    player.RatingChange, player.Spawned, player.Refunded, player.SupplyToAllies, player.SupplyFromAllies, player.TopUnit];
+                var row = grid.Rows[grid.Rows.Add()];
+                for (var column = 0; column < values.Length; column++) row.Cells[column].Value = values[column];
+            }
+            if (players.Length > 0) grid.Sort(grid.Columns[2], System.ComponentModel.ListSortDirection.Descending);
+            grid.CellFormatting += (_, args) =>
+            {
+                if (args.Value is double value && double.IsPositiveInfinity(value))
+                {
+                    args.Value = "∞";
+                    args.FormattingApplied = true;
+                }
+            };
+            grid.ClearSelection();
+            grid.Height = grid.ColumnHeadersHeight + players.Length * grid.RowTemplate.Height + SystemInformation.HorizontalScrollBarHeight + 2;
+            var panel = new Panel { Dock = DockStyle.Top, Height = teamTitle.Height + grid.Height + 8 };
+            panel.Controls.AddRange([grid, teamTitle]);
+            return panel;
+
+            void AddColumn(string label, int width, string format, bool isName = false, bool isText = false)
+            {
+                grid.Columns.Add(new DataGridViewTextBoxColumn
+                {
+                    HeaderText = label, Width = width, Frozen = isName, ValueType = isName || isText ? typeof(string) : typeof(double),
+                    SortMode = DataGridViewColumnSortMode.Automatic,
+                    DefaultCellStyle = new DataGridViewCellStyle { Format = format, Alignment = isName || isText
+                        ? DataGridViewContentAlignment.MiddleLeft : DataGridViewContentAlignment.MiddleRight }
+                });
+            }
+        }
+    }
 
     private Control BuildBody()
     {
@@ -166,7 +378,7 @@ internal sealed class ReplayPreviewForm : Form
                 ?? throw new InvalidDataException($"지원 지도 목록에 없습니다. {replay.MapName} ({replay.MapId})");
             map.SetMap(definition);
             loadedReplay = replay;
-            matchTitle.Text = definition.Name;
+            matchTitle.Text = ReplayMapCatalog.KoreanName(definition.Name);
             matchSubtitle.Text = $"{Path.GetFileName(path)} · 1초 탐색 · 위치는 체크포인트 기준";
             timelineSlider.Maximum = Math.Max(0, (int)Math.Ceiling(replay.DurationSeconds));
             timelineSlider.Value = 0;
@@ -175,6 +387,7 @@ internal sealed class ReplayPreviewForm : Form
             playbackMs = 0;
             ShowFrame(0);
             _ = LoadUnitImagesAsync(replay);
+            _ = LoadUnitOptionsAsync();
             DiagnosticLog.Write("REPLAY", $"loaded={Path.GetFileName(path)} map={replay.MapName} frames={replay.Frames.Count} unitCounts=[{string.Join(',', replay.Frames.Select(frame => frame.Units.Count))}]");
         }
         catch (Exception ex)
@@ -226,6 +439,19 @@ internal sealed class ReplayPreviewForm : Form
         catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException or System.Text.Json.JsonException) { }
     }
 
+    private async Task LoadUnitOptionsAsync()
+    {
+        try
+        {
+            var options = await UnitImageHttp.GetFromJsonAsync<UnitOption[]>(
+                "data/tables/Options.json", imageLifetime.Token);
+            if (IsDisposed || options is null) return;
+            foreach (var option in options) unitOptions.TryAdd(option.Id, option);
+            map.Invalidate();
+        }
+        catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException or System.Text.Json.JsonException) { }
+    }
+
     private void ReplaceTeamPanels(ReplayArchive replay)
     {
         if (layoutRoot is null) return;
@@ -249,6 +475,7 @@ internal sealed class ReplayPreviewForm : Form
         map.SetReplayFrame(frame, loadedReplay.Players, playerColors, unitImages);
         map.UnitCategories = unitCategories;
         map.UnitNames = unitNames;
+        map.UnitOptions = unitOptions;
         clock.Text = $"{FormatTime(timeMs / 1000d)} / {FormatTime(loadedReplay.DurationSeconds)}";
         matchSubtitle.Text = "기록된 좌표 사이의 이동은 추정값입니다. · 이미지 BA ReCard";
     }
@@ -388,6 +615,9 @@ internal sealed class ReplayPreviewForm : Form
         private enum UnitKind { Unknown, Infantry, Tank, Artillery, Helicopter, Aircraft }
         public IReadOnlyDictionary<int, int>? UnitCategories;
         public IReadOnlyDictionary<int, string>? UnitNames;
+        public IReadOnlyDictionary<int, UnitOption>? UnitOptions;
+        private readonly ToolTip loadoutTip = new();
+        private readonly List<(RectangleF Bounds, ReplayUnit Unit)> markerHits = [];
         private RectangleF baseMapArea;
         private RectangleF mapArea;
         private ReplayFrame? replayFrame;
@@ -438,6 +668,7 @@ internal sealed class ReplayPreviewForm : Form
             using var grid = new Pen(Color.FromArgb(26, 255, 255, 255));
             for (var i = 1; i < 12; i++) g.DrawLine(grid, mapArea.Left + mapArea.Width * i / 12, mapArea.Top, mapArea.Left + mapArea.Width * i / 12, mapArea.Bottom);
             for (var i = 1; i < 8; i++) g.DrawLine(grid, mapArea.Left, mapArea.Top + mapArea.Height * i / 8, mapArea.Right, mapArea.Top + mapArea.Height * i / 8);
+            markerHits.Clear();
             if (replayFrame is not null) DrawReplayUnits(g, replayFrame);
             if (definition is not null)
                 foreach (var objective in definition.Objectives)
@@ -457,6 +688,9 @@ internal sealed class ReplayPreviewForm : Form
                 var v = (definition.North - unit.Z) / definition.Height;
                 if (u is < 0 or > 1 || v is < 0 or > 1) continue;
                 var point = ToMapPoint(new PointF(u, v));
+                markerHits.Add((new RectangleF(point.X - 17, point.Y - 13, 34, 26), unit));
+                var replacement = unit.OptionIds.Select(id => UnitOptions?.GetValueOrDefault(id)?.ReplaceUnitName)
+                    .FirstOrDefault(name => !string.IsNullOrWhiteSpace(name));
                 var team = replayPlayers?.GetValueOrDefault(unit.OwnerId)?.Team ?? 0;
                 var color = replayColors?.GetValueOrDefault(unit.OwnerId, team == 1 ? Enemy : Ally) ?? Muted;
                 var kind = UnitCategories?.GetValueOrDefault(unit.UnitTypeId) switch
@@ -479,16 +713,34 @@ internal sealed class ReplayPreviewForm : Form
                     var h = thumbnail.Height * scale;
                     g.DrawImage(thumbnail, point.X - w / 2, point.Y - h / 2, w, h);
                     g.DrawRectangle(border, tile.X, tile.Y, tile.Width, tile.Height);
-                    continue;
                 }
-                DrawUnitMarker(g, point, kind, string.Empty, color);
+                else DrawUnitMarker(g, point, kind, string.Empty, color);
+                var label = replacement ?? (replayImages?.ContainsKey(unit.UnitTypeId) == true
+                    ? null : UnitNames?.GetValueOrDefault(unit.UnitTypeId));
+                if (label is null) continue;
                 using var text = new SolidBrush(Color.FromArgb(225, TextMain));
                 using var background = new SolidBrush(Color.FromArgb(190, Canvas));
-                if (UnitNames?.GetValueOrDefault(unit.UnitTypeId) is not { } label) continue;
-                var size = g.MeasureString(label, new Font("Bahnschrift SemiBold", 7f));
+                using var labelFont = new Font("Bahnschrift SemiBold", 7f);
+                var size = g.MeasureString(label, labelFont);
                 g.FillRectangle(background, point.X + 15, point.Y - size.Height / 2, size.Width + 4, size.Height);
-                g.DrawString(label, new Font("Bahnschrift SemiBold", 7f), text, point.X + 17, point.Y - size.Height / 2);
+                g.DrawString(label, labelFont, text, point.X + 17, point.Y - size.Height / 2);
             }
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            base.OnMouseMove(e);
+            var unit = e.Button == MouseButtons.None
+                ? markerHits.LastOrDefault(marker => marker.Bounds.Contains(e.Location)).Unit : null;
+            var tip = string.Empty;
+            if (unit is not null)
+            {
+                var name = UnitNames?.GetValueOrDefault(unit.UnitTypeId) ?? $"Unit #{unit.UnitTypeId}";
+                var options = unit.OptionIds.Select(id => UnitOptions?.GetValueOrDefault(id) is { } option
+                    ? option.ReplaceUnitName ?? option.Name ?? $"Option #{id}" : $"Option #{id}");
+                tip = string.Join(Environment.NewLine, options.Prepend(name));
+            }
+            if (loadoutTip.GetToolTip(this) != tip) loadoutTip.SetToolTip(this, tip);
         }
 
         private static void DrawUnitMarker(Graphics g, PointF center, UnitKind kind, string label, Color color)
@@ -624,7 +876,11 @@ internal sealed class ReplayPreviewForm : Form
 
         protected override void Dispose(bool disposing)
         {
-            if (disposing) mapImage?.Dispose();
+            if (disposing)
+            {
+                loadoutTip.Dispose();
+                mapImage?.Dispose();
+            }
             base.Dispose(disposing);
         }
     }

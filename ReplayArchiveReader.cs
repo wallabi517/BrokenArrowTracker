@@ -4,9 +4,14 @@ using System.Text.Json;
 namespace BrokenArrowSquadTracker;
 
 internal sealed record ReplayPlayer(long Id, string Name, int Team);
-internal sealed record ReplayUnit(long NetId, long OwnerId, int UnitTypeId, float X, float Y, float Z);
+internal sealed record ReplayUnit(long NetId, long OwnerId, int UnitTypeId, float X, float Y, float Z)
+{
+    public IReadOnlyList<int> OptionIds { get; init; } = [];
+}
 internal sealed record ReplayFrame(long TimeMs, IReadOnlyList<ReplayUnit> Units);
-internal sealed record ReplayPosition(long TimeMs, float X, float Y, float Z);
+internal enum ReplayPositionSource { Snapshot, Spawn, Transform }
+internal sealed record ReplayPosition(long TimeMs, float X, float Y, float Z,
+    ReplayPositionSource Source = ReplayPositionSource.Snapshot);
 internal sealed record ReplayArchive(string Path, int MapId, string MapName, double DurationSeconds,
     IReadOnlyDictionary<long, ReplayPlayer> Players, IReadOnlyList<ReplayFrame> Frames,
     IReadOnlyDictionary<long, int> MessagesPerSecond, IReadOnlyDictionary<long, List<ReplayPosition>> Positions,
@@ -38,8 +43,13 @@ internal static class ReplayArchiveReader
             var index = entry.GetProperty("InfoIndex").GetInt32();
             var owner = entry.GetProperty("ClientId").GetInt64();
             if (index < 0 || index >= infos.GetArrayLength() || !players.ContainsKey(owner)) continue;
-            var type = infos[index].GetProperty("UnitId").GetInt32();
-            identities[id] = new ReplayUnit(id, owner, type, float.NaN, float.NaN, float.NaN);
+            var info = infos[index];
+            var type = info.GetProperty("UnitId").GetInt32();
+            var options = info.TryGetProperty("Options", out var selected) && selected.ValueKind == JsonValueKind.Array
+                ? selected.EnumerateArray().Where(option => option.ValueKind == JsonValueKind.Number && option.TryGetInt32(out _))
+                    .Select(option => option.GetInt32()).ToArray()
+                : [];
+            identities[id] = new ReplayUnit(id, owner, type, float.NaN, float.NaN, float.NaN) { OptionIds = options };
         }
         var positions = new Dictionary<long, List<ReplayPosition>>();
         var victims = model.RootElement.GetProperty("Details").GetProperty("UnitDeaths")
@@ -47,6 +57,8 @@ internal static class ReplayArchiveReader
         var deaths = new Dictionary<long, long>();
         var embarked = new Dictionary<long, ReplayPosition>();
         var counts = ReadSession(archive, identities.Keys.ToHashSet(), positions, victims, deaths, embarked);
+        foreach (var track in positions.Values) NormalizePositionTrack(track);
+        RepairCheckpointPositions(frames, positions);
         var embarkedUntil = embarked.ToDictionary(pair => pair.Key, pair =>
             positions.GetValueOrDefault(pair.Key)?.FirstOrDefault(position =>
             {
@@ -91,9 +103,9 @@ internal static class ReplayArchiveReader
             if (payload[cursor + 1] != 0) continue;
             var size = BitConverter.ToUInt16(payload, cursor + 2);
             if (size != bodyLength - 4) continue;
-            if (payload[cursor] == 0xD1)
-                ReadPositionUpdates(payload, cursor + 4, (long)timestamp, units, positions);
-            else if (payload[cursor] == 0xD2)
+            // D1 component positions can differ from the simultaneous D6 world transform
+            // by several kilometers. They are not reliable anchors for map markers.
+            if (payload[cursor] == 0xD2)
                 ReadUnitSpawn(payload, cursor + 4, (long)timestamp, units, positions, embarked);
             else if (payload[cursor] == 0xD4 && payload[cursor + 4] == 8)
             {
@@ -124,7 +136,7 @@ internal static class ReplayArchiveReader
         var point = new Point3(BitConverter.ToSingle(data, cursor), BitConverter.ToSingle(data, cursor + 4),
             BitConverter.ToSingle(data, cursor + 8), true);
         if (!IsMapPosition(point)) return;
-        var position = new ReplayPosition(time, point.X, point.Y, point.Z);
+        var position = new ReplayPosition(time, point.X, point.Y, point.Z, ReplayPositionSource.Spawn);
         AddPosition(positions, id, position);
         if (parent != id && units.Contains(parent)) embarked.TryAdd(id, position);
     }
@@ -167,7 +179,7 @@ internal static class ReplayArchiveReader
                 cursor += 4;
             }
             if (known && link == 0 && (flags & 7) != 0 && IsMapPosition(new Point3(x, y, z, true)))
-                pending[id] = new ReplayPosition(time, x, y, z);
+                pending[id] = new ReplayPosition(time, x, y, z, ReplayPositionSource.Transform);
         }
         if (cursor != data.Length) return;
         foreach (var (id, position) in pending) AddPosition(positions, id, position);
@@ -177,51 +189,6 @@ internal static class ReplayArchiveReader
     {
         if (!positions.TryGetValue(id, out var track)) positions[id] = track = [];
         track.Add(position);
-    }
-
-    private static void ReadPositionUpdates(byte[] data, int start, long time, HashSet<long> units,
-        Dictionary<long, List<ReplayPosition>> positions)
-    {
-        var cursor = start;
-        if (!TryReadVarint(data, ref cursor, out var entityCount) || entityCount > 4096) return;
-        var updates = new List<(long Id, ReplayPosition Position)>();
-        for (ulong index = 0; index < entityCount; index++)
-        {
-            if (!TryReadVarint(data, ref cursor, out var encoded) ||
-                !TryReadVarint(data, ref cursor, out var fieldCount) || fieldCount > 65536) return;
-            var id = (long)(encoded >> 1);
-            for (ulong field = 0; field < fieldCount; field++)
-            {
-                if (cursor >= data.Length) return;
-                var component = data[cursor++];
-                if (component == 255)
-                {
-                    if (cursor >= data.Length) return;
-                    var mode = data[cursor++];
-                    if (mode == 0)
-                    {
-                        if (cursor >= data.Length) return;
-                        component = data[cursor++];
-                    }
-                    else if (mode == 1 && TryReadVarint(data, ref cursor, out _)) component = 255;
-                    else return;
-                }
-                if (!TryReadVarint(data, ref cursor, out var length) || length > (ulong)(data.Length - cursor)) return;
-                if (component == 10 && (encoded & 1) == 0 && units.Contains(id) &&
-                    TryReadPosition(data, cursor, cursor + (int)length, out var point) &&
-                    IsMapPosition(point))
-                {
-                    updates.Add((id, new ReplayPosition(time, point.X, point.Y, point.Z)));
-                }
-                cursor += (int)length;
-            }
-        }
-        if (cursor != data.Length) return;
-        foreach (var update in updates)
-        {
-            if (!positions.TryGetValue(update.Id, out var track)) positions[update.Id] = track = [];
-            track.Add(update.Position);
-        }
     }
 
     private static int ReadStreamInteger(Stream input)
@@ -235,6 +202,115 @@ internal static class ReplayArchiveReader
             if (next < 128) return value;
         }
         throw new InvalidDataException("Invalid replay message length.");
+    }
+
+    private static void NormalizePositionTrack(List<ReplayPosition> track)
+    {
+        if (track.Count < 2) return;
+        var kept = 0;
+        for (var index = 0; index < track.Count; index++)
+        {
+            var sample = track[index];
+            if (AtOrigin(sample.X, sample.Z)) continue;
+            if (kept > 0 && track[kept - 1].TimeMs == sample.TimeMs)
+                track[kept - 1] = sample;
+            else
+                track[kept++] = sample;
+        }
+        track.RemoveRange(kept, track.Count - kept);
+
+        // Repeated horizontal coordinates can accompany rotation or height changes.
+        // Reserve the last second for the next horizontal update rather than
+        // treating those repeated coordinates as a new movement anchor each time.
+        kept = 0;
+        for (var index = 0; index < track.Count;)
+        {
+            var first = track[index++];
+            var last = first;
+            while (index < track.Count && track[index].Source != ReplayPositionSource.Spawn &&
+                Math.Abs(track[index].X - first.X) <= 0.25f && Math.Abs(track[index].Z - first.Z) <= 0.25f)
+                last = track[index++];
+            track[kept++] = first;
+            if (last.TimeMs == first.TimeMs) continue;
+            var holdEnd = index < track.Count ? Math.Min(last.TimeMs, track[index].TimeMs - 1000) : last.TimeMs;
+            if (holdEnd > first.TimeMs) track[kept++] = last with { TimeMs = holdEnd };
+        }
+        track.RemoveRange(kept, track.Count - kept);
+
+        kept = 0;
+        for (var index = 0; index < track.Count; index++)
+        {
+            var sample = track[index];
+            if (kept > 0 && index + 1 < track.Count && sample.Source != ReplayPositionSource.Spawn)
+            {
+                var before = track[kept - 1];
+                var after = track[index + 1];
+                if (after.TimeMs - before.TimeMs <= 3500 &&
+                    !CanConnect(before, sample) && !CanConnect(sample, after) && CanConnect(before, after))
+                    continue;
+            }
+            track[kept++] = sample;
+        }
+        track.RemoveRange(kept, track.Count - kept);
+
+        static bool CanConnect(ReplayPosition a, ReplayPosition b)
+        {
+            var reach = 18 + 0.85 * Math.Abs(b.TimeMs - a.TimeMs);
+            var dx = (double)b.X - a.X;
+            var dz = (double)b.Z - a.Z;
+            return dx * dx + dz * dz <= reach * reach;
+        }
+    }
+
+    private static bool AtOrigin(float x, float z) => Math.Abs(x) < 1 && Math.Abs(z) < 1;
+
+    private static void RepairCheckpointPositions(List<ReplayFrame> frames,
+        Dictionary<long, List<ReplayPosition>> tracks)
+    {
+        var lastGood = new Dictionary<long, ReplayPosition>();
+        for (var index = 0; index < frames.Count; index++)
+        {
+            var frame = frames[index];
+            var units = new List<ReplayUnit>(frame.Units.Count);
+            foreach (var unit in frame.Units)
+            {
+                var world = tracks.TryGetValue(unit.NetId, out var track)
+                    ? track.LastOrDefault(point => point.TimeMs <= frame.TimeMs) : null;
+                var following = track?.FirstOrDefault(point => point.TimeMs > frame.TimeMs);
+                var atOrigin = AtOrigin(unit.X, unit.Z);
+                if (!atOrigin && world is not null && following is not null &&
+                    frame.TimeMs - world.TimeMs <= 60_000 && following.TimeMs - frame.TimeMs <= 60_000)
+                {
+                    var fraction = (double)(frame.TimeMs - world.TimeMs) / (following.TimeMs - world.TimeMs);
+                    var x = world.X + (float)(fraction * (following.X - world.X));
+                    var z = world.Z + (float)(fraction * (following.Z - world.Z));
+                    var span = Math.Sqrt(Math.Pow(following.X - world.X, 2) + Math.Pow(following.Z - world.Z, 2));
+                    var tolerance = Math.Max(120, span * 0.5);
+                    if (Math.Pow(unit.X - x, 2) + Math.Pow(unit.Z - z, 2) > tolerance * tolerance)
+                    {
+                        var y = world.Y + (float)(fraction * (following.Y - world.Y));
+                        units.Add(unit with { X = x, Y = y, Z = z });
+                        lastGood[unit.NetId] = new(frame.TimeMs, x, y, z);
+                        continue;
+                    }
+                }
+                if (!atOrigin)
+                {
+                    lastGood[unit.NetId] = new(frame.TimeMs, unit.X, unit.Y, unit.Z);
+                    units.Add(unit);
+                    continue;
+                }
+
+                // The checkpoint can retain a unit while exporting a zero position.
+                // Keep its last confirmed world position when available.
+                var sample = lastGood.GetValueOrDefault(unit.NetId);
+                if (world is not null && (sample is null || world.TimeMs >= sample.TimeMs))
+                    sample = world;
+                if (sample is not null)
+                    units.Add(unit with { X = sample.X, Y = sample.Y, Z = sample.Z });
+            }
+            frames[index] = frame with { Units = units };
+        }
     }
 
     public static string? FindLatestReplay()

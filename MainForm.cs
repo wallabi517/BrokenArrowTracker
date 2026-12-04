@@ -435,10 +435,12 @@ public sealed class MainForm : Form
     private void UpdateMapPanel()
     {
         if (mapPanel is null || lobbyTable is null) return;
-        mapPanel.Controls.Clear();
         mapPanel.Visible = lastMapCandidates.Length > 0;
-        lobbyTable.Top = mapPanel.Visible ? 156 : 24;
-        if (!mapPanel.Visible) return;
+        lobbyTable.Top = lastMapCandidates.Length > 0 ? 156 : 24;
+        if (ReferenceEquals(mapPanel.Tag, lastMapCandidates)) return;
+        mapPanel.Tag = lastMapCandidates;
+        while (mapPanel.Controls.Count > 0) mapPanel.Controls[0].Dispose();
+        if (lastMapCandidates.Length == 0) return;
 
         var cards = new FlowLayoutPanel { Location = new Point(14, 10), Height = 86,
             Width = Math.Max(0, mapPanel.ClientSize.Width - 28), Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right,
